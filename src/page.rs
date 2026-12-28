@@ -221,6 +221,40 @@ fn clip(l: &[[f32; 2]], b: [[f32; 2]; 2]) -> Vec<[f32; 2]> {
     l
 }
 
+/// What turns the screws or nuts of a step.
+fn tool_of<'a>(s: &Step, plan: &'a Plan) -> Option<&'a str> {
+    let new = |k: &&Kind| {
+        s.put
+            .iter()
+            .any(|g| g.0.len() == 1 && k.parts.contains(&g.0[0]))
+    };
+    plan.kinds
+        .iter()
+        .filter(new)
+        .find_map(|k| k.tool.as_deref())
+}
+/// Every tool once, keys first, small to large.
+fn tools(plan: &Plan) -> Vec<&str> {
+    let mut l: Vec<&str> = plan
+        .kinds
+        .iter()
+        .filter_map(|k| k.tool.as_deref())
+        .collect();
+    let size = |t: &str| {
+        t.split(' ')
+            .next()
+            .and_then(|n| n.parse::<f32>().ok())
+            .unwrap_or(0.0)
+    };
+    l.sort_by(|a, b| {
+        a.ends_with("wrench")
+            .cmp(&b.ends_with("wrench"))
+            .then(size(a).total_cmp(&size(b)))
+    });
+    l.dedup();
+    l
+}
+
 /// What to do in a step, where the picture alone would leave a doubt.
 pub fn say(s: &Step, plan: &Plan) -> String {
     let joint = s.joint.map(|j| format!(" This makes the joint {}.", plan.joints[j].name.replace('_', " "))).unwrap_or_default();
@@ -241,7 +275,22 @@ pub fn say(s: &Step, plan: &Plan) -> String {
     } else {
         String::new()
     };
-    (t + &joint).trim().to_string()
+    let tool = tool_of(s, plan)
+        .map(|t| format!(" You need the {t}."))
+        .unwrap_or_default();
+    // Said once, where it begins.
+    let before = plan
+        .steps
+        .iter()
+        .position(|x| std::ptr::eq(x, s))
+        .and_then(|k| k.checked_sub(1))
+        .is_some_and(|k| plan.steps[k].falls);
+    let hold = if s.falls && !before {
+        " Hold it or lay it down: it does not stand by itself yet."
+    } else {
+        ""
+    };
+    (t + &joint + &tool + hold).trim().to_string()
 }
 
 pub struct Manual {
@@ -268,7 +317,27 @@ pub fn manual(parts: &[Part], plan: &Plan, title: &str) -> Manual {
     let mut p = shift(&cover, [EDGE, 170.0]);
     put(&mut p, EDGE, 86.0, 30.0, true, INK, &fit(title, 30.0, inner));
     let some = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
-    put(&mut p, EDGE, 110.0, 12.0, false, SOFT, &format!("{}, {}", some(n, "part"), some(plan.steps.len(), "step")));
+    put(
+        &mut p,
+        EDGE,
+        110.0,
+        12.0,
+        false,
+        SOFT,
+        &format!("{}, {}", some(n, "part"), some(plan.steps.len(), "step")),
+    );
+    let need = tools(plan).join(", ");
+    if !need.is_empty() {
+        put(
+            &mut p,
+            EDGE,
+            128.0,
+            12.0,
+            false,
+            SOFT,
+            &fit(&format!("You need: {need}"), 12.0, inner),
+        );
+    }
     pages.push(p);
 
     // The parts, three to a row.
@@ -633,7 +702,23 @@ pub fn json(plan: &Plan) -> String {
             if let Some(j) = s.joint {
                 more += &format!(",\"joint\":{}", quote(&plan.joints[j].name));
             }
-            if s.close.is_some() || s.tight || s.joint.is_some() {
+            if s.falls {
+                more += ",\"stands\":false";
+            }
+            if let Some(t) = tool_of(s, plan) {
+                more += &format!(",\"tool\":{}", quote(t));
+            }
+            if !s.shut.is_empty() {
+                more += &format!(
+                    ",\"shut_off_by\":[{}]",
+                    s.shut
+                        .iter()
+                        .map(|(i, k)| format!(r#"{{"part":{i},"step":{}}}"#, k + 1))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+            }
+            if !say(s, plan).is_empty() {
                 more += &format!(",\"say\":{}", quote(&say(s, plan)));
             }
             format!(r#"{{"step":{},"onto":[{}],"put":[{}],"by_hand":{}{more}}}"#, i + 1, list(&s.on), put.join(","), s.tight)
@@ -647,6 +732,13 @@ pub fn json(plan: &Plan) -> String {
             format!(r#"{{"name":{},"kind":{},"child":[{}],"on":[{}],"at":{},"axis":{axis},"range":{range}}}"#, quote(&j.name), quote(&j.kind), list(&j.child), list(&j.on), v(j.at))
         }).collect();
         more += &format!(",\"joints\":[{}]", l.join(","));
+    }
+    let tools = tools(plan);
+    if !tools.is_empty() {
+        more += &format!(
+            ",\"tools\":[{}]",
+            tools.iter().map(|t| quote(t)).collect::<Vec<_>>().join(",")
+        );
     }
     if !plan.broken.is_empty() {
         more += &format!(",\"rules_not_kept\":[{}]", plan.broken.iter().map(|b| quote(b)).collect::<Vec<_>>().join(","));

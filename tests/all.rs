@@ -452,3 +452,135 @@ fn mcp() {
     let (_, o, _) = program(&["mcp", "--local"], call(1, "plan", r#"{"path":"C:/Windows/x.obj"}"#.into()).as_bytes());
     assert!(o.contains("not in this folder"), "{o}");
 }
+
+/// A six-sided prism, or a hole of that shape in a round head, `flat` mm between its sides.
+fn six(name: &str, at: V, flat: f32, h: f32, head: Option<f32>) -> Part {
+    let ring = |r: f32, n: usize, z: f32| -> Vec<V> {
+        (0..24)
+            .map(|i| {
+                let i = i * n / 24 * 24 / n;
+                let t = i as f32 / 24.0 * std::f32::consts::TAU;
+                [at[0] + r * t.cos(), at[1] + r * t.sin(), at[2] + z]
+            })
+            .collect()
+    };
+    let corner = flat / 3f32.sqrt();
+    let mut t: Vec<Tri> = vec![];
+    let mut wall = |a: &[V], b: &[V]| {
+        (0..24).for_each(|i| {
+            let j = (i + 1) % 24;
+            t.extend([[a[i], a[j], b[j]], [a[i], b[j], b[i]]])
+        })
+    };
+    let flat_end = |z: f32| vec![[at[0], at[1], at[2] + z]; 24];
+    match head {
+        None => {
+            wall(&flat_end(0.0), &ring(corner, 6, 0.0));
+            wall(&ring(corner, 6, 0.0), &ring(corner, 6, h));
+            wall(&ring(corner, 6, h), &flat_end(h));
+        }
+        Some(r) => {
+            wall(&flat_end(0.0), &ring(r, 24, 0.0));
+            wall(&ring(r, 24, 0.0), &ring(r, 24, h));
+            wall(&ring(r, 24, h), &ring(corner, 6, h));
+            wall(&ring(corner, 6, h), &ring(corner, 6, h / 2.0));
+            wall(&ring(corner, 6, h / 2.0), &flat_end(h / 2.0));
+        }
+    }
+    // Triangles without an area come from the ends, and the walls look outwards.
+    t.retain(|t| {
+        let (a, b): (V, V) = (
+            std::array::from_fn(|k| t[1][k] - t[0][k]),
+            std::array::from_fn(|k| t[2][k] - t[0][k]),
+        );
+        (0..3).any(|k| (a[k] * b[(k + 1) % 3] - a[(k + 1) % 3] * b[k]).abs() > 1e-9)
+    });
+    t.iter_mut().for_each(|t| t.swap(1, 2));
+    if t.iter()
+        .map(|t| {
+            t[0][0] * (t[1][1] * t[2][2] - t[1][2] * t[2][1])
+                - t[0][1] * (t[1][0] * t[2][2] - t[1][2] * t[2][0])
+                + t[0][2] * (t[1][0] * t[2][1] - t[1][1] * t[2][0])
+        })
+        .sum::<f32>()
+        < 0.0
+    {
+        t.iter_mut().for_each(|t| t.swap(1, 2));
+    }
+    Part {
+        name: name.into(),
+        tris: t,
+    }
+}
+
+#[test]
+fn tools_are_read_from_the_shape() {
+    let base = || block("Base", [-50.0, -50.0, 0.0], [100.0, 100.0, 10.0]);
+    let with = |p: Part| {
+        let p = made(&[base(), p]);
+        (p.kinds[1].tool.clone(), page::json(&p))
+    };
+    // An M3 screw has a head of 5.5 mm and a hole of 2.5, an M3 nut is 5.5 mm wide.
+    let (tool, json) = with(six("Screw", [0.0, 0.0, 10.0], 2.5, 3.0, Some(2.75)));
+    assert_eq!(tool.as_deref(), Some("2.5 mm hex key"));
+    assert!(
+        json.contains(r#""tools":["2.5 mm hex key"]"#)
+            && json.contains("You need the 2.5 mm hex key."),
+        "{json}"
+    );
+    assert_eq!(
+        with(six("Nut", [0.0, 0.0, 10.0], 5.5, 2.4, None))
+            .0
+            .as_deref(),
+        Some("5.5 mm wrench")
+    );
+    assert_eq!(with(rod("Pin", [0.0, 0.0, 10.0], 2.75, 9.0, 2)).0, None);
+    // A foot with a hole for a nut is no screw.
+    assert_eq!(
+        with(six("Foot", [0.0, 0.0, 10.0], 8.0, 9.0, Some(20.0))).0,
+        None
+    );
+}
+
+#[test]
+fn what_falls_over_is_said_once() {
+    let p = [
+        block("Beam", [0.0, 0.0, 50.0], [300.0, 40.0, 20.0]),
+        block("Left foot", [0.0, 0.0, 0.0], [40.0, 40.0, 50.0]),
+        block("Right foot", [262.0, 0.0, 0.0], [38.0, 40.0, 50.0]),
+    ];
+    let m = made(&p);
+    assert_eq!(
+        m.steps.iter().map(|s| s.falls).collect::<Vec<_>>(),
+        [true, false]
+    );
+    assert!(page::say(&m.steps[0], &m).starts_with("Hold it"));
+    // Without its second foot it never stands, so nobody needs to be told.
+    assert!(!made(&p[..2]).steps[0].falls);
+}
+
+#[test]
+fn what_a_later_step_shuts_off_is_listed() {
+    // A box of a tray and a lid around a ball that lies in it.
+    let p = [
+        block("Floor", [0.0, 0.0, 0.0], [60.0, 60.0, 5.0]),
+        block("Wall", [0.0, 0.0, 5.0], [5.0, 60.0, 30.0]),
+        block("Wall", [55.0, 0.0, 5.0], [5.0, 60.0, 30.0]),
+        block("End", [5.0, 0.0, 5.0], [50.0, 5.0, 30.0]),
+        block("End", [5.0, 55.0, 5.0], [50.0, 5.0, 30.0]),
+        block("Weight", [20.0, 20.0, 5.0], [20.0, 20.0, 10.0]),
+        block("Lid", [0.0, 0.0, 35.0], [60.0, 60.0, 5.0]),
+    ];
+    let m = made(&p);
+    // The planner may close the box with the lid or with the floor; the weight is in before, and that step shuts it in.
+    let (weight, last) = (
+        step_of(&m, 5),
+        (0..7)
+            .filter(|&i| i != 5)
+            .map(|i| step_of(&m, i))
+            .max()
+            .unwrap(),
+    );
+    assert!(weight < last, "{:?}", m.steps);
+    assert_eq!(m.steps[weight - 1].shut, [(5, last - 1)]);
+}

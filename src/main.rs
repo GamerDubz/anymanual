@@ -44,6 +44,10 @@ How the order is found
   of 15 to 180 degrees followed by a slide, and threads of common pitch, with 0.1 mm of give or less for small parts. play_mm is
   the least room at the sides. Parts must be closed for that. Points and edges are tested, so look at the section in the manual.
   If that fails too, the part held least is marked to be fitted by hand (by_hand in the JSON). Nothing is bent in thought.
+  Between orders that work, it prefers one where the rest stands by itself, few changes of direction, and one kind of part
+  after the other. Weight is taken as the volume. stands: false in the JSON marks steps where the thing falls over if nobody
+  holds it. shut_off_by lists parts that a later step locks in for good, which matters for things such as a battery.
+  tool and tools: the hex key or wrench for screws and nuts, read from their six sides. Cross and star heads are not known.
   It does not know about glue, screws that are not in the model, or how heavy a thing is to hold.
 
 Joints and rules

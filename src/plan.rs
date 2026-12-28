@@ -18,6 +18,8 @@ pub struct Kind {
     pub full: f32,
     /// A bar or a disc: two of its sizes are its diameter.
     pub round: bool,
+    /// What turns it, for screws and nuts with six sides, such as "2.5 mm hex key".
+    pub tool: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -34,6 +36,10 @@ pub struct Step {
     pub joint: Option<usize>,
     /// Of a close step, the least room at the sides in mm.
     pub play: Option<f32>,
+    /// After this step the thing does not stand by itself, the way it is drawn.
+    pub falls: bool,
+    /// Parts put on here that no straight way leads to any more after a later step: the part and that step, from 0.
+    pub shut: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +148,118 @@ fn eigen(mut m: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
     (o.map(|i| m[i][i]), a)
 }
 
+/// Reads from the six sides of a screw or a nut which key or wrench turns it.
+fn tool(t: &[Tri]) -> Option<String> {
+    const KEYS: [f32; 11] = [1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 14.0];
+    const WRENCHES: [f32; 18] = [
+        4.0, 5.0, 5.5, 7.0, 8.0, 10.0, 11.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 21.0, 22.0,
+        24.0, 30.0,
+    ];
+    let (size, axes) = own_box(t);
+    if size[1] > 60.0 || t.len() > 60_000 {
+        return None;
+    }
+    for a in axes {
+        let [p, q, _] = frame(a);
+        let wide = |d: V| {
+            t.iter().flatten().fold([f32::MAX, f32::MIN], |r, v| {
+                [r[0].min(dot(*v, d)), r[1].max(dot(*v, d))]
+            })
+        };
+        let (x, y) = (wide(p), wide(q));
+        let c = [(x[0] + x[1]) / 2.0, (y[0] + y[1]) / 2.0];
+        let across = (x[1] - x[0]).max(y[1] - y[0]);
+        // The sides along the axis: which way each looks, and how far out it is; below zero it looks inwards.
+        let mut sides: Vec<(f32, f32)> = vec![];
+        for t in t {
+            let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+            let long = dot(n, n).sqrt();
+            if long < 1e-6 || dot(n, a).abs() > long * 0.02 {
+                continue;
+            }
+            let n = [dot(n, p) / long, dot(n, q) / long];
+            let out = (dot(t[0], p) - c[0]) * n[0] + (dot(t[0], q) - c[1]) * n[1];
+            let angle = n[1].atan2(n[0]).to_degrees().rem_euclid(360.0);
+            if !sides.iter().any(|s| {
+                (s.1 - out).abs() < 0.02 + out.abs() * 0.01
+                    && ((s.0 - angle + 540.0).rem_euclid(360.0) - 180.0).abs() < 1.5
+            }) {
+                sides.push((angle, out));
+            }
+            // A round thing of many faces has no six sides, whatever else it has.
+            if sides.len() > 600 {
+                return None;
+            }
+        }
+        for &(from, out) in &sides {
+            let six: Vec<f32> = sides
+                .iter()
+                .filter(|s| (s.1 - out).abs() < 0.03 + out.abs() * 0.015)
+                .map(|s| (s.0 - from).rem_euclid(360.0))
+                .collect();
+            if six.len() != 6
+                || !six.iter().all(|v| {
+                    let r = v.rem_euclid(60.0);
+                    !(2.0..=58.0).contains(&r)
+                })
+            {
+                continue;
+            }
+            let flat = out.abs() * 2.0;
+            let (list, by, what): (&[f32], f32, &str) = if out < 0.0 {
+                (&KEYS, 0.13, "hex key")
+            } else {
+                (&WRENCHES, 0.21, "wrench")
+            };
+            // The key of a screw is not much smaller than its head: otherwise it is a hole for a nut.
+            let near = list
+                .iter()
+                .filter(|k| (*k - flat).abs() <= by && (out > 0.0 || across < flat * 3.4))
+                .min_by(|a, b| (*a - flat).abs().total_cmp(&(*b - flat).abs()));
+            if let Some(k) = near {
+                return Some(format!("{k} mm {what}"));
+            }
+        }
+    }
+    None
+}
+
+/// How far the lowest points of a part reach each way, and how high they are.
+struct Foot {
+    low: f32,
+    reach: [f32; FEET],
+}
+/// Directions in which a thing may fall over.
+const FEET: usize = 16;
+fn way(i: usize) -> [f32; 2] {
+    // The same on every computer: no sine is asked.
+    const C: [f32; 5] = [
+        1.0,
+        0.923_879_5,
+        std::f32::consts::FRAC_1_SQRT_2,
+        0.382_683_43,
+        0.0,
+    ];
+    let c = |i: usize| match i % 16 {
+        k @ 0..=4 => C[k],
+        k @ 5..=8 => -C[8 - k],
+        k @ 9..=12 => -C[k - 8],
+        k => C[16 - k],
+    };
+    [c(i), c(i + 12)]
+}
+fn foot(t: &[Tri]) -> Foot {
+    let low = t.iter().flatten().fold(f32::MAX, |a, v| a.min(v[2]));
+    let mut reach = [f32::MIN; FEET];
+    for v in t.iter().flatten().filter(|v| v[2] < low + 0.2) {
+        for (i, r) in reach.iter_mut().enumerate() {
+            let d = way(i);
+            *r = r.max(v[0] * d[0] + v[1] * d[1]);
+        }
+    }
+    Foot { low, reach }
+}
+
 /// Puts parts of one shape together. Mirror images are two shapes.
 fn kinds(parts: &[Part], shapes: &[Shape]) -> Vec<Kind> {
     let mut o: Vec<Kind> = vec![];
@@ -152,7 +270,14 @@ fn kinds(parts: &[Part], shapes: &[Shape]) -> Vec<Kind> {
     for (i, s) in shapes.iter().enumerate() {
         match o.iter_mut().find(|k| alike(&shapes[k.parts[0]], s)) {
             Some(k) => k.parts.push(i),
-            None => o.push(Kind { name: parts[i].name.clone(), parts: vec![i], size: s.size, full: s.full, round: s.round }),
+            None => o.push(Kind {
+                name: parts[i].name.clone(),
+                parts: vec![i],
+                size: s.size,
+                full: s.full,
+                round: s.round,
+                tool: tool(&parts[i].tris),
+            }),
         }
     }
     for k in &mut o {
@@ -444,12 +569,20 @@ struct Planner<'a> {
     split: RefCell<Vec<usize>>,
     /// With so many parts left no order keeps the rules, so they are let go for one step.
     loose: Cell<usize>,
+    feet: Vec<Foot>,
+    /// The way the last part came off, and what it was.
+    last: Cell<(usize, usize)>,
 }
 
 /// Boxes of triangles opened for close looks in one plan. Beyond that the rest is left to the hands. The same on every computer.
 const LOOKS: u64 = 100_000_000;
 /// The same where there are many parts: one long thread among them is rare, and nobody should wait for it.
 const LOOKS_MANY: u64 = 30_000_000;
+/// What it costs, in the order of taking apart, when the rest falls over, when the way changes, and when the kind does.
+/// A part as large as the largest costs 2, and the whole height 1.
+const FALLS: f32 = 1.0;
+const TURNS: f32 = 0.6;
+const OTHER: f32 = 0.2;
 /// Parts looked at closely when everything locks.
 const TRIED: usize = 24;
 
@@ -493,6 +626,27 @@ impl Planner<'_> {
         };
         (0..w.dirs.len()).filter(|&d| !w.block[d][i].meets(left)).max_by(|&a, &b| good(a).total_cmp(&good(b)))
     }
+    /// Would these stand by themselves on what is lowest of them, without one of them?
+    fn stands(&self, all: &[usize], without: usize) -> bool {
+        let l = || all.iter().copied().filter(|&i| i != without);
+        let low = l().fold(f32::MAX, |a, i| a.min(self.feet[i].low));
+        let (mut v, mut m, mut reach) = (0f32, [0f32; 2], [f32::MIN; FEET]);
+        for i in l() {
+            v += self.vol[i];
+            (0..2).for_each(|k| m[k] += self.vol[i] * (self.mid[i][k] - self.mid[all[0]][k]));
+            if self.feet[i].low < low + 0.2 {
+                reach
+                    .iter_mut()
+                    .zip(&self.feet[i].reach)
+                    .for_each(|(a, b)| *a = a.max(*b));
+            }
+        }
+        let c: [f32; 2] = std::array::from_fn(|k| m[k] / v.max(1e-9) + self.mid[all[0]][k]);
+        reach.iter().enumerate().all(|(i, r)| {
+            let d = way(i);
+            c[0] * d[0] + c[1] * d[1] <= r + 0.01
+        })
+    }
     fn centre(&self, s: &Set) -> V {
         let l = s.list();
         let v: f32 = l.iter().map(|&i| self.vol[i]).sum::<f32>().max(1e-9);
@@ -513,6 +667,9 @@ impl Planner<'_> {
             let whole = self.whole(&left);
             let biggest = all.iter().fold(0f32, |a, &i| a.max(self.vol[i]));
             let mut best: Option<(f32, usize, usize)> = None;
+            // With very many parts this look would take longest of all.
+            let stood = all.len() <= 400 && self.stands(&all, usize::MAX);
+            let last = self.last.get();
             for &i in &all {
                 let Some(d) = self.free(i, &left) else { continue };
                 let mut rest = left.clone();
@@ -522,12 +679,17 @@ impl Planner<'_> {
                 }
                 // Small things first, then high ones; and what stays must hang together.
                 let apart = whole && !self.whole(&rest);
-                let s = self.vol[i] / biggest * 2.0 - self.mid[i][2] / self.high.max(1e-3) - self.w.dirs[d][2] * 0.5 + if apart { 8.0 } else { 0.0 };
+                let s = self.vol[i] / biggest * 2.0 - self.mid[i][2] / self.high.max(1e-3) - self.w.dirs[d][2] * 0.5 + if apart { 8.0 } else { 0.0 }
+                    // What is left should not fall over while the rest goes on; then, one way and one kind after the other.
+                    + if stood && !self.stands(&all, i) { FALLS } else { 0.0 }
+                    + if d != last.0 { TURNS } else { 0.0 }
+                    + if self.kind[i] != last.1 { OTHER } else { 0.0 };
                 if best.is_none_or(|b| s < b.0 - 1e-4) {
                     best = Some((s, i, d));
                 }
             }
             if let Some((_, i, d)) = best {
+                self.last.set((d, self.kind[i]));
                 // Its twins that are just as free come along in the same step.
                 let mut put = vec![(vec![i], self.w.dirs[d])];
                 left.del(i);
@@ -786,10 +948,87 @@ pub fn plan_with(parts: &[Part], most: usize, rules: &Rules) -> Plan {
     let w = ways(parts, &box_);
     let mut all = Set::new(n);
     (0..n).for_each(|i| all.add(i));
-    let vol = shapes.iter().map(|s| (s.vol as f32).max(s.size[0] * s.size[1] * s.size[2] * 0.02)).collect();
-    let p = Planner { w: &w, kind, vol, mid: box_.iter().map(|b| mul(add(b[0], b[1]), 0.5)).collect(), high: box_.iter().fold(0.0, |a, b| a.max(b[1][2])), wide: box_.iter().flat_map(|b| (0..3).map(|k| b[1][k] - b[0][k])).fold(1e-3, f32::max), most: most.max(1), parts, rules, bodies: OnceCell::new(), tries: (0..n).map(|_| OnceCell::new()).collect(), known: Default::default(), split: Default::default(), loose: Cell::new(0) };
+    let vol = shapes
+        .iter()
+        .map(|s| (s.vol as f32).max(s.size[0] * s.size[1] * s.size[2] * 0.02))
+        .collect();
+    let p = Planner {
+        w: &w,
+        kind,
+        vol,
+        mid: box_.iter().map(|b| mul(add(b[0], b[1]), 0.5)).collect(),
+        high: box_.iter().fold(0.0, |a, b| a.max(b[1][2])),
+        wide: box_
+            .iter()
+            .flat_map(|b| (0..3).map(|k| b[1][k] - b[0][k]))
+            .fold(1e-3, f32::max),
+        most: most.max(1),
+        parts,
+        rules,
+        bodies: OnceCell::new(),
+        tries: (0..n).map(|_| OnceCell::new()).collect(),
+        known: Default::default(),
+        split: Default::default(),
+        loose: Cell::new(0),
+        feet: each(parts, |p| foot(&p.tris)),
+        last: Cell::new((usize::MAX, usize::MAX)),
+    };
     let mut steps = p.build(all, 0);
     let mut broken = vec![];
+    // What a later step shuts off, for whoever wants to change the order or the design.
+    let mut open: Vec<(usize, usize)> = vec![];
+    let mut whole = false;
+    for k in 0..steps.len() {
+        let new: Vec<usize> = steps[k]
+            .put
+            .iter()
+            .flat_map(|p| p.0.iter().copied())
+            .collect();
+        let there: Vec<usize> = steps[k].on.iter().chain(&new).copied().collect();
+        let mut now = Set::new(n);
+        there.iter().for_each(|&i| now.add(i));
+        steps[k].falls = !p.stands(&there, usize::MAX);
+        whole = there.len() == n && !steps[k].falls;
+        open.extend(
+            steps[k]
+                .put
+                .iter()
+                .filter(|g| g.0.len() == 1)
+                .map(|g| (g.0[0], k)),
+        );
+        let shut: Vec<_> = open
+            .iter()
+            .copied()
+            .filter(|&(i, s)| {
+                s < k
+                    && now.has(i)
+                    && !steps[s].tight
+                    && steps[s].close.is_none()
+                    && (0..w.dirs.len()).all(|d| w.block[d][i].meets(&now))
+            })
+            .collect();
+        open.retain(|x| !shut.contains(x));
+        shut.into_iter()
+            .for_each(|(i, s)| steps[s].shut.push((i, k)));
+    }
+    // A thing that never stands, such as a door, is held or lies all the while: nothing to say.
+    // And what is built apart, to be put on as one, can lie on the table.
+    let apart: Vec<bool> = (0..steps.len())
+        .map(|k| {
+            steps[k + 1..]
+                .iter()
+                .flat_map(|s| &s.put)
+                .any(|g| g.0.len() > 1 && steps[k].on.iter().all(|i| g.0.contains(i)))
+        })
+        .collect();
+    steps
+        .iter_mut()
+        .zip(apart)
+        .filter(|s| s.1)
+        .for_each(|s| s.0.falls = false);
+    if !whole {
+        steps.iter_mut().for_each(|s| s.falls = false);
+    }
     let said = |l: &[usize]| parts[l[0]].name.clone();
     for (k, s) in steps.iter_mut().enumerate() {
         let new: Vec<usize> = s.put.iter().flat_map(|p| p.0.iter().copied()).collect();

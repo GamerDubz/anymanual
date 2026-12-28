@@ -9,7 +9,7 @@ shelf.pdf
 ```
 
 It works out the order itself: which part comes first, from which side it goes on, and which small parts must be in before a big one
-closes them off. Twist locks, threads and tight fits are found by moving the real surfaces past each other. You get a PDF with a cover, a parts list, a cut list for wood, and a drawing with arrows for every step.
+closes them off. Of the orders that work it takes one that stands by itself where it can, with few changes of direction. Twist locks, threads and tight fits are found by moving the real surfaces past each other. For screws and nuts with six sides it names the hex key or wrench. You get a PDF with a cover, a parts list, a cut list for wood, and a drawing with arrows for every step.
 One small program, no dependencies, nothing leaves your computer.
 
 ## Install
@@ -76,6 +76,8 @@ The local server reports its app name, version, and readiness at `GET /health`.
 
 ## What it does not do
 
+- Tools are named only for six sides: hex keys from 1.5 to 14 mm and wrenches from 4 to 30 mm. Screws with a cross or a star are not recognised.
+- Whether a thing stands is worked out from its shape as if everything had the same weight. It says "hold it" for the main build only.
 - It finds straight moves, a turn followed by a straight move, and threads of common pitch. Things that bend or snap, or need a longer
   way round, are marked "fit together by hand".
 - A close fit is tested at points and edges of the surfaces, not everywhere. Look at the cut in the manual before you rely on it.
@@ -90,7 +92,7 @@ Read the manual once before you give it to someone.
 Its order is right for every test model whose right order is known (a table, a shelf with dowels, a closed box with something inside,
 bolted plates and others: see `tests/all.rs`; a twist lock, a
 thread, a hinge and others: `tests/close.rs`). It also ran on all 221 printer models that come with Cura 5.4: 65 are a single piece and
-are refused, and for the other 156 it made 1,678 steps, of which 265 (16%) are marked "by hand".
+are refused, and for the other 156 it made 1,681 steps, of which 265 (16%) are marked "by hand".
 205 of those are parts drawn into each other, or with holes in their skin, so no way in can be found. Nobody has checked those 156 orders one by one.
 
 ## Build
@@ -107,11 +109,11 @@ the browser version, already loaded, in Node 24.
 
 | | Program | WASM |
 |---|---:|---:|
-| Voron 2 350, whole manual | 1,121.7 ms | 3,569.4 ms |
-| Voron 2 350, plan only | 648.6 ms |  |
-| Weedo X40, plan only | 839.5 ms |  |
-| Atom 3 Lite, plan only | 794.9 ms |  |
-| Size on disk (Windows) | 1,320 KiB | 405 KiB |
+| Voron 2 350, whole manual | 1,005.9 ms | 3,379.9 ms |
+| Voron 2 350, plan only | 632.7 ms |  |
+| Weedo X40, plan only | 815.6 ms |  |
+| Atom 3 Lite, plan only | 784.8 ms |  |
+| Size on disk (Windows) | 1,369 KiB | 423 KiB |
 
 Planning takes 1.3 to 3.6 times as long as in 1.0.0 on these printers: parts that do not go in straight are now tried again with exact
 fits and turns. That search is limited, and models without such parts skip it.
