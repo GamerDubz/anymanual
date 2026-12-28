@@ -1,0 +1,79 @@
+{
+ "machine": "AMD Ryzen 5 2600 Six-Core Processor, Windows_NT 10.0.26300, Node 24.22.1",
+ "runs": 7,
+ "bytes": {
+  "program": 984576,
+  "wasm": 289853
+ },
+ "cases": {
+  "Voron 2 350, whole manual": {
+   "program_ms": [
+    606.81,
+    606.75,
+    723.27,
+    645.79,
+    2991.2,
+    6662.29,
+    1039.29
+   ],
+   "wasm_ms": [
+    2313.71,
+    2376.23,
+    2722.33,
+    3601.54,
+    4197.43,
+    4921.58,
+    2559.07
+   ],
+   "sha256": {
+    "program": "767aab3ebb83555858f3f560e59a7513e904df4fefa0d95aa09b239fbdb877b9",
+    "wasm": "639315004739f0c3a48730db26d4d89ebed314f44ef2597599577808e53be9f6"
+   }
+  },
+  "Voron 2 350, plan only": {
+   "program_ms": [
+    181.3,
+    181.89,
+    179.5,
+    177.99,
+    174.1,
+    183.21,
+    189.81
+   ],
+   "wasm_ms": [],
+   "sha256": {
+    "program": "c3eaad41821b6b67fe3a19670ee257a0e295427a45313ce409ee38fc6bf7a90b"
+   }
+  },
+  "Weedo X40, plan only": {
+   "program_ms": [
+    676.21,
+    638.65,
+    630.52,
+    594.97,
+    625.98,
+    709.86,
+    863.41
+   ],
+   "wasm_ms": [],
+   "sha256": {
+    "program": "609cf7a841c0d74d8bd8d961bb77b21337ba8ff5891d13cbc96f069623848c4e"
+   }
+  },
+  "Atom 3 Lite, plan only": {
+   "program_ms": [
+    594.34,
+    518.4,
+    470.88,
+    488.59,
+    472.28,
+    482.99,
+    462.05
+   ],
+   "wasm_ms": [],
+   "sha256": {
+    "program": "46877e1b9f3cb0ef6b46074e7b3f10be550dad5ab32afd136478b6c3e71d2e9b"
+   }
+  }
+ }
+}
