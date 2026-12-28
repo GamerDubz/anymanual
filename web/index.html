@@ -16,6 +16,14 @@ canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor
 canvas:active{cursor:grabbing}
 #num{position:absolute;left:24px;top:18px;font-size:44px;font-weight:700;line-height:1;pointer-events:none}
 #note{position:absolute;left:24px;top:70px;color:var(--dim);max-width:32ch;pointer-events:none}
+#tools{position:absolute;right:20px;top:18px;display:flex;gap:8px;align-items:center;justify-content:flex-end;flex-wrap:wrap;max-width:calc(100% - 130px)}
+#tools button{padding:7px 12px}#tools button[aria-pressed=true]{background:var(--accent);color:var(--on);border-color:var(--accent)}
+#where{display:flex;gap:8px;align-items:center;flex-basis:100%;justify-content:flex-end}#where input{width:150px;accent-color:var(--accent)}
+#ruler{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#ruler line{stroke:var(--bad);stroke-width:2}#ruler circle{fill:var(--bad);stroke:var(--panel);stroke-width:1.5}
+#size{position:absolute;left:0;top:0;padding:5px 10px;border-radius:6px;background:var(--ink);color:var(--bg);font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;pointer-events:none}
+#size small{display:block;font-weight:400;opacity:.8}
+.measure canvas,.measure canvas:active{cursor:crosshair}
 #bar{position:absolute;left:20px;right:20px;bottom:18px;display:flex;gap:10px;align-items:center}
 #bar input{flex:1;min-width:0;accent-color:var(--accent)}
 button,.act{font:inherit;font-weight:600;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:9px 15px;cursor:pointer;display:inline-block;text-align:center;text-decoration:none}
@@ -35,15 +43,20 @@ header p{margin:2px 0 14px;color:var(--dim);font-size:13px}
 #start h2{font-size:30px;line-height:1.15;margin:0 0 8px;text-wrap:balance}
 #start p{color:var(--dim);margin:0 0 20px;max-width:46ch}
 #start .row{justify-content:center}
+#wait{position:absolute;inset:0;display:grid;place-content:center;background:var(--bg);color:var(--dim)}
 #error{color:var(--bad)!important;margin:16px 0 0!important}
 body.drag main{outline:3px solid var(--accent);outline-offset:-3px}
 [hidden]{display:none!important}
 input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
-@media(max-width:800px){body.open{grid-template:minmax(50%,1fr) auto/1fr}aside{border-left:0;border-top:1px solid var(--line);max-height:46vh}#num{font-size:34px;left:18px}#note{left:18px;top:58px}}
+@media(max-width:800px){body.open{grid-template:minmax(50%,1fr) auto/1fr}aside{border-left:0;border-top:1px solid var(--line);max-height:46vh}#num{font-size:34px;left:18px}#note{left:18px;top:58px}#tools{right:14px;top:14px}#where input{width:110px}body.cut #note{top:100px}}
 </style>
 <main>
   <canvas id="gl" aria-label="3D view. Drag to turn, scroll to zoom."></canvas>
+  <svg id="ruler" aria-hidden="true"></svg>
   <div id="num"></div><div id="note" role="status"></div>
+  <div id="tools"><button id="cut" aria-pressed="false">Cut open</button><button id="measure" aria-pressed="false">Measure</button>
+    <div id="where" hidden><input id="depth" type="range" min="0" max="1000" aria-label="Where the cut goes"><button id="side" aria-label="Cut from another side">Side</button></div></div>
+  <div id="size" role="status" hidden></div>
   <div id="bar"><button id="prev" aria-label="Step back">Back</button><input id="step" type="range" min="0" step="1" aria-label="Step"><button id="next" class="main" aria-label="Next step">Next</button></div>
   <div id="start">
     <h2>A building manual for any 3D model</h2>
@@ -51,6 +64,7 @@ input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
     <div class="row"><label class="act main">Choose a model<input id="pick" type="file" accept=".stl,.obj,.3mf,.glb,.gltf"></label><button id="demo">Try an example</button></div>
     <p id="error" role="alert"></p>
   </div>
+  <div id="wait" role="status" hidden>Working out how it goes together</div>
 </main>
 <aside>
   <header><h1 id="name"></h1><p id="facts"></p><div class="row"><a class="act main" id="pdf">Download PDF</a><a class="act" id="pages" target="_blank" rel="noopener">View pages</a><label class="act">Open<input id="pick2" type="file" accept=".stl,.obj,.3mf,.glb,.gltf" aria-label="Open another model"></label></div></header>
@@ -62,8 +76,10 @@ const $=i=>document.getElementById(i),dark=matchMedia("(prefers-color-scheme:dar
 let engine,view,plan,step=0,links=[];
 
 async function open(name,bytes){
-  $("error").textContent="";
+  $("error").textContent="";$("note").textContent="";
   try{
+    // Close fits can take some seconds: say so before the work starts.
+    $("wait").hidden=false;await new Promise(r=>setTimeout(r,30));
     const e=engine??=(await WebAssembly.instantiate(await(await fetch("anymanual.wasm")).arrayBuffer(),{})).instance.exports;
     const title=name.replace(/\.[^.]*$/,"").replaceAll("_"," ")||"Manual",t=new TextEncoder().encode(title);
     const at=e.room(t.length+bytes.length),m=new Uint8Array(e.memory.buffer,at,t.length+bytes.length);
@@ -82,7 +98,7 @@ async function open(name,bytes){
     const broke=x instanceof WebAssembly.RuntimeError;if(broke)engine=null;
     document.body.classList.remove("open");$("start").hidden=false;
     $("error").textContent=name+": "+(broke?"the model is too large or damaged":x.message);
-  }
+  }finally{$("wait").hidden=true}
 }
 function split(b){
   const o=[],d=new DataView(b.buffer);
@@ -99,7 +115,7 @@ function go(n){
     s.put.filter(p=>p.parts.length==1).forEach(p=>add(p.parts[0]));
   }
   $("num").textContent=s?step:"";
-  $("note").textContent=!s?"Finished":s.by_hand?"These parts lock into each other: fit them together by hand.":s.put.some(p=>p.parts.length>1)?"Put the two assemblies together.":"";
+  $("note").textContent=!s?"Finished":s.say?s.say+(s.play_mm?` Room at the sides: ${s.play_mm.toFixed(2)} mm.`:""):s.by_hand?"These parts lock into each other: fit them together by hand.":s.put.some(p=>p.parts.length>1)?"Put the two assemblies together.":"";
   $("step").value=step;$("prev").disabled=!step;$("next").textContent=step==plan.steps.length?"Finish":step?"Next":"Start";
   $("list").replaceChildren(...plan.kinds.filter(k=>!s||need.has(k.id)).map(k=>{
     const li=document.createElement("li"),c=(e,t)=>{const x=document.createElement(e);x.textContent=t;li.append(x)};
@@ -114,20 +130,28 @@ function go(n){
 $("next").onclick=()=>go(step==plan.steps.length?0:step+1);
 $("prev").onclick=()=>go(step-1);
 $("step").oninput=e=>go(+e.target.value);
-addEventListener("keydown",e=>{if(!plan||$("start").hidden==false||e.target.matches("input"))return;if(e.key=="ArrowRight")$("next").click();if(e.key=="ArrowLeft"&&step)$("prev").click()});
+const press=(b,on)=>$(b).setAttribute("aria-pressed",on);
+$("cut").onclick=()=>{const on=$("where").hidden;$("where").hidden=!on;press("cut",on);document.body.classList.toggle("cut",on);view.slice=on?view.facing():null;$("depth").value=on?view.middle():500;view.ask()};
+$("side").onclick=()=>{view.slice=(view.slice+1)%6;$("depth").value=view.middle();view.ask()};
+$("depth").oninput=()=>view.ask();
+$("measure").onclick=()=>{const on=!document.body.classList.contains("measure");document.body.classList.toggle("measure",on);press("measure",on);view.spots=[];view.ask()};
+addEventListener("keydown",e=>{if(e.key=="Escape"&&document.body.classList.contains("measure"))return $("measure").click();if(!plan||$("start").hidden==false||e.target.matches("input"))return;if(e.key=="ArrowRight")$("next").click();if(e.key=="ArrowLeft"&&step)$("prev").click()});
 
 class View{
   constructor(c){
-    this.c=c;const g=this.g=c.getContext("webgl2",{antialias:true});if(!g){$("note").textContent="The 3D view needs WebGL 2. The PDF works without it.";return}
+    this.c=c;const g=this.g=c.getContext("webgl2",{antialias:true,stencil:true});if(!g){$("note").textContent="The 3D view needs WebGL 2. The PDF works without it.";return}
     const p=this.p=g.createProgram();
-    for(const[t,s]of[[g.VERTEX_SHADER,`uniform mat4 m;uniform vec3 by;in vec3 p;out vec3 w;void main(){w=p;gl_Position=m*vec4(p+by,1);}`],[g.FRAGMENT_SHADER,`uniform vec4 col;uniform vec3 sun;in vec3 w;out vec4 o;
-      void main(){float l=1.;if(col.a>.5){vec3 n=normalize(cross(dFdx(w),dFdy(w)));l=.72+.28*max(0.,dot(n,sun))+.06*n.z;}o=vec4(col.rgb*l,1);}`]]){
+    for(const[t,s]of[[g.VERTEX_SHADER,`uniform mat4 m;uniform vec3 by,at;uniform vec4 spin;in vec3 p;out vec3 w;
+      void main(){vec3 q=p-at,a=spin.xyz;float s=sin(spin.w),c=cos(spin.w);w=q*c+cross(a,q)*s+a*dot(a,q)*(1.-c)+at+by;gl_Position=m*vec4(w,1);}`],[g.FRAGMENT_SHADER,`uniform vec4 col,cut;uniform vec3 sun;in vec3 w;out vec4 o;
+      void main(){if(dot(w,cut.xyz)>cut.w)discard;float l=1.;
+        if(col.a>.5){vec3 n=normalize(cross(dFdx(w),dFdy(w)));l=.72+.28*max(0.,dot(n,sun))+.06*n.z;}o=vec4(col.rgb*l,1);}`]]){
       const o=g.createShader(t);g.shaderSource(o,"#version 300 es\nprecision highp float;"+s);g.compileShader(o);if(!g.getShaderParameter(o,g.COMPILE_STATUS))throw Error(g.getShaderInfoLog(o));g.attachShader(p,o)}
-    g.linkProgram(p);g.useProgram(p);this.u={};for(const n of["m","by","col","sun"])this.u[n]=g.getUniformLocation(p,n);
-    g.enable(g.DEPTH_TEST);g.enable(g.POLYGON_OFFSET_FILL);g.polygonOffset(1,1);this.a=-.6;this.e=.45;this.parts=[];
-    const last=new Map;let pinch=0;
-    c.onpointerdown=e=>{c.setPointerCapture(e.pointerId);last.set(e.pointerId,e)};
-    c.onpointerup=c.onpointercancel=e=>{last.delete(e.pointerId);pinch=0};
+    g.linkProgram(p);g.useProgram(p);this.u={};for(const n of["m","by","col","sun","at","spin","cut"])this.u[n]=g.getUniformLocation(p,n);
+    g.enable(g.DEPTH_TEST);g.enable(g.POLYGON_OFFSET_FILL);g.polygonOffset(1,1);this.a=-.6;this.e=.45;this.parts=[];this.spots=[];this.slice=null;
+    const last=new Map;let pinch=0,down=null;
+    c.onpointerdown=e=>{c.setPointerCapture(e.pointerId);last.set(e.pointerId,e);down=last.size==1?e:null};
+    c.onpointercancel=e=>{last.delete(e.pointerId);pinch=0};
+    c.onpointerup=e=>{if(down&&document.body.classList.contains("measure")&&Math.hypot(e.clientX-down.clientX,e.clientY-down.clientY)<5)this.mark(e.offsetX,e.offsetY);last.delete(e.pointerId);pinch=0};
     c.onpointermove=e=>{const p=last.get(e.pointerId);if(!p)return;const dx=e.clientX-p.clientX,dy=e.clientY-p.clientY;last.set(e.pointerId,e);
       if(last.size==2){const[a,b]=[...last.values()],d=Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);if(pinch)this.zoom*=pinch/d;pinch=d}
       else{this.a-=dx*.008;this.e=Math.max(-1.5,Math.min(1.5,this.e+dy*.008))}this.ask()};
@@ -142,25 +166,94 @@ class View{
       const a=[1/0,1/0,1/0],b=[-1/0,-1/0,-1/0];
       for(let k=0;k<t.length;k++){const j=k%3;if(t[k]<a[j])a[j]=t[k];if(t[k]>b[j])b[j]=t[k]}
       for(let j=0;j<3;j++){lo[j]=Math.min(lo[j],a[j]);hi[j]=Math.max(hi[j],b[j])}
-      return{t:buf(t),n:t.length/3,e:buf(edges[i]),m:edges[i].length/3,lo:a,hi:b};
+      return{raw:t,t:buf(t),n:t.length/3,e:buf(edges[i]),m:edges[i].length/3,lo:a,hi:b};
     });
-    this.zoom=1;this.at=null;
+    this.zoom=1;this.at=null;this.spots=[];this.box=[lo,hi];
   }
   /** Shows a step: its new parts slide in from where the manual draws them. */
   show(s){
     if(!this.g)return;
-    this.parts.forEach(p=>{p.on=!s;p.by=null});
+    this.parts.forEach(p=>{p.on=!s;p.by=p.turn=null});this.spots=[];
     if(s){s.onto.forEach(i=>this.parts[i].on=true);
       const all=[...s.onto,...s.put.flatMap(p=>p.parts)].map(i=>this.parts[i]),d=[0,1,2].map(j=>Math.max(...all.map(p=>p.hi[j]))-Math.min(...all.map(p=>p.lo[j]))),big=Math.hypot(...d);
       for(const q of s.put){const ps=q.parts.map(i=>this.parts[i]);
         const long=[0,1,2].reduce((a,j)=>a+Math.abs(q.push[j])*(Math.max(...ps.map(p=>p.hi[j]))-Math.min(...ps.map(p=>p.lo[j]))),0);
         const far=Math.max(big*.12,Math.min(big*.5,long*1.15));
-        ps.forEach(p=>{p.on=true;p.by=q.push.map(v=>-v*far)})}}
+        ps.forEach(p=>{p.on=true;p.by=q.push.map(v=>-v*far);p.turn=q.turn})}}
     // Everything in view, with the parts where they come from.
     const lo=[1/0,1/0,1/0],hi=[-1/0,-1/0,-1/0];
     for(const p of this.parts)if(p.on)for(let j=0;j<3;j++){const b=p.by?.[j]??0;lo[j]=Math.min(lo[j],p.lo[j]+Math.min(0,b));hi[j]=Math.max(hi[j],p.hi[j]+Math.max(0,b))}
     this.goal={t:lo.map((v,j)=>(v+hi[j])/2),r:Math.hypot(...lo.map((v,j)=>hi[j]-v))/2};this.at??=structuredClone(this.goal);
-    this.from=performance.now();this.ask();
+    this.time=s?.put.some(q=>q.turn)?Math.max(...s.put.map(q=>Math.abs(q.turn?.degrees??0)))>360?3200:2000:900;
+    this.from=performance.now();if(this.slice!=null)$("depth").value=this.middle();this.ask();
+  }
+  /** Where a part is with a share t of its way done: slid in first, then turned. */
+  pose(p,t){
+    const q=p.turn,ease=x=>(1-Math.max(0,Math.min(1,x)))**3;
+    if(!p.by)return{by:[0,0,0],at:[0,0,0],spin:[0,0,0,0]};
+    if(!q)return{by:p.by.map(v=>v*ease(t)),at:[0,0,0],spin:[0,0,0,0]};
+    const k=ease(t/.55),x=Math.max(0,(t-.55)/.45),a=-q.degrees*(1-x*x*(3-2*x));
+    return{by:p.by.map((v,j)=>v*k+q.axis[j]*q.pitch_mm*a/360),at:q.at,spin:[...q.axis,a*Math.PI/180]};
+  }
+  /** The side to cut away: 0 to 5 for x, y, z from above, then from below. The one that faces you. */
+  facing(){const f=[Math.sin(this.a),-Math.cos(this.a)],j=Math.abs(f[0])>Math.abs(f[1])?0:1;return j+(f[j]<0?3:0)}
+  /** The cut through the middle of what is new, as the slider counts. */
+  middle(){
+    const j=this.slice%3,n=this.parts.filter(p=>p.on&&p.by),a=n.length?n.slice(0,1):this.parts.filter(p=>p.on),lo=Math.min(...a.map(p=>p.lo[j])),hi=Math.max(...a.map(p=>p.hi[j]));
+    const r=((lo+hi)/2-this.box[0][j])/(this.box[1][j]-this.box[0][j]||1);return 1000*(this.slice<3?r:1-r);
+  }
+  /** The plane of the cut: what is beyond it is not drawn. */
+  plane(){
+    if(this.slice==null)return[0,0,0,1];
+    const j=this.slice%3,up=this.slice<3?1:-1,r=$("depth").value/1000,[lo,hi]=this.box,n=[0,0,0];n[j]=up;
+    // A hair more at the ends, so that nothing is cut there.
+    return[...n,up*(up>0?lo[j]+(hi[j]-lo[j])*r:hi[j]-(hi[j]-lo[j])*r)+(hi[j]-lo[j])*.0007];
+  }
+  /** Fills a part where it is cut: there one looks through more backs than fronts of it. */
+  cap(p,rgb,cut){
+    const g=this.g,j=this.slice%3,v=[];
+    g.enable(g.STENCIL_TEST);g.disable(g.DEPTH_TEST);g.colorMask(false,false,false,false);
+    g.stencilFunc(g.ALWAYS,0,255);g.stencilOpSeparate(g.FRONT,g.KEEP,g.KEEP,g.DECR_WRAP);g.stencilOpSeparate(g.BACK,g.KEEP,g.KEEP,g.INCR_WRAP);
+    g.bindBuffer(g.ARRAY_BUFFER,p.t);g.vertexAttribPointer(0,3,g.FLOAT,false,0,0);g.drawArrays(g.TRIANGLES,0,p.n);
+    g.enable(g.DEPTH_TEST);g.colorMask(true,true,true,true);g.stencilFunc(g.NOTEQUAL,0,255);g.stencilOp(g.ZERO,g.ZERO,g.ZERO);
+    const[lo,hi]=this.box,by=Math.hypot(...hi.map((h,k)=>h-lo[k]));
+    for(const[s,t]of[[0,0],[1,0],[0,1],[1,1]]){const q=[0,0,0],a=(j+1)%3,b=(j+2)%3;q[j]=cut[3]*cut[j];q[a]=s?hi[a]+by:lo[a]-by;q[b]=t?hi[b]+by:lo[b]-by;v.push(...q)}
+    g.uniform3f(this.u.by,0,0,0);g.uniform3f(this.u.at,0,0,0);g.uniform4f(this.u.spin,0,0,0,0);g.uniform4f(this.u.cut,0,0,0,1);
+    g.uniform4f(this.u.col,...rgb.map(c=>c*.62),0);g.bindBuffer(g.ARRAY_BUFFER,this.quad??=g.createBuffer());g.bufferData(g.ARRAY_BUFFER,new Float32Array(v),g.DYNAMIC_DRAW);
+    g.vertexAttribPointer(0,3,g.FLOAT,false,0,0);g.drawArrays(g.TRIANGLE_STRIP,0,4);g.disable(g.STENCIL_TEST);g.uniform4f(this.u.cut,...cut);
+  }
+  /** Puts a mark on what is under the pointer: on a corner if one is close by. */
+  mark(x,y){
+    const w=this.c.clientWidth,h=this.c.clientHeight,{eye,r,u,f,z,asp}=this.eyes,sx=(2*x/w-1)*asp/z,sy=(1-2*y/h)/z,d=[0,1,2].map(j=>r[j]*sx+u[j]*sy-f[j]),cut=this.plane();
+    let best=1/0,hit=null;
+    for(const p of this.parts){if(!p.on)continue;const t=p.raw;
+      for(let i=0;i<t.length;i+=9){
+        const ax=t[i],ay=t[i+1],az=t[i+2],ex=t[i+3]-ax,ey=t[i+4]-ay,ez=t[i+5]-az,fx=t[i+6]-ax,fy=t[i+7]-ay,fz=t[i+8]-az;
+        const px=d[1]*fz-d[2]*fy,py=d[2]*fx-d[0]*fz,pz=d[0]*fy-d[1]*fx,det=ex*px+ey*py+ez*pz;if(Math.abs(det)<1e-12)continue;
+        const qx=eye[0]-ax,qy=eye[1]-ay,qz=eye[2]-az,a=(qx*px+qy*py+qz*pz)/det;if(a<0||a>1)continue;
+        const kx=qy*ez-qz*ey,ky=qz*ex-qx*ez,kz=qx*ey-qy*ex,b=(d[0]*kx+d[1]*ky+d[2]*kz)/det;if(b<0||a+b>1)continue;
+        const k=(fx*kx+fy*ky+fz*kz)/det;if(k<=0||k>=best)continue;
+        const at=d.map((v,j)=>eye[j]+v*k);if(at[0]*cut[0]+at[1]*cut[1]+at[2]*cut[2]>cut[3])continue;
+        best=k;hit={at,t,i};
+      }}
+    if(this.spots.length==2)this.spots=[];
+    if(hit){
+      const near=[0,3,6].map(k=>[...hit.t.subarray(hit.i+k,hit.i+k+3)]).map(v=>[v,this.flat(v)]).map(([v,q])=>[v,Math.hypot(q[0]-x,q[1]-y)]).sort((a,b)=>a[1]-b[1])[0];
+      this.spots.push(near[1]<12?near[0]:hit.at);
+    }
+    this.ask();
+  }
+  /** Where a point is on the screen. */
+  flat(v){const m=this.m,q=[0,1,3].map(k=>m[k]*v[0]+m[4+k]*v[1]+m[8+k]*v[2]+m[12+k]);return[(q[0]/q[2]+1)/2*this.c.clientWidth,(1-q[1]/q[2])/2*this.c.clientHeight]}
+  ruler(){
+    const s=this.spots.map(v=>this.flat(v)),on=document.body.classList.contains("measure"),z=$("size");
+    $("ruler").innerHTML=(s.length==2?`<line x1="${s[0][0]}" y1="${s[0][1]}" x2="${s[1][0]}" y2="${s[1][1]}"/>`:"")+s.map(p=>`<circle cx="${p[0]}" cy="${p[1]}" r="5"/>`).join("");
+    z.hidden=!on;if(!on)return;
+    if(s.length<2){z.textContent=s.length?"Click a second point":"Click two points";z.style.transform=`translate(${(this.c.clientWidth-z.offsetWidth)/2}px,${this.c.clientHeight-116}px)`;return}
+    const d=this.spots[1].map((v,j)=>Math.abs(v-this.spots[0][j])),n=v=>v.toFixed(2).replace(/\.?0+$/,"");
+    z.textContent=n(Math.hypot(...d))+" mm";const t=document.createElement("small");t.textContent=`${n(d[0])} wide, ${n(d[1])} deep, ${n(d[2])} high`;z.append(t);
+    const x=(s[0][0]+s[1][0])/2,y=(s[0][1]+s[1][1])/2;
+    z.style.transform=`translate(${Math.max(8,Math.min(this.c.clientWidth-z.offsetWidth-8,x+12))}px,${Math.max(8,Math.min(this.c.clientHeight-z.offsetHeight-72,y+12))}px)`;
   }
   ask(){if(!this.wait&&this.at){this.wait=true;requestAnimationFrame(t=>{this.wait=false;this.draw(t)})}}
   draw(now){
@@ -169,20 +262,21 @@ class View{
     for(let j=0;j<3;j++){const s=this.goal.t[j]-this.at.t[j];this.at.t[j]+=s*q;move+=Math.abs(s)}
     const s=this.goal.r-this.at.r;this.at.r+=s*q;move+=Math.abs(s);
     // Wait a moment, then slide in.
-    const t=still?1:Math.max(0,Math.min(1,(now-this.from-450)/900)),k=(1-t)**3;
+    const t=still||document.body.classList.contains("measure")?1:Math.max(0,Math.min(1,(now-this.from-450)/this.time));
     const css=getComputedStyle(document.body),rgb=n=>{const v=css.getPropertyValue(n).trim();return[1,3,5].map(i=>parseInt(v.length<5?v[(i+1)/2].repeat(2):v.slice(i,i+2),16)/255)};
-    g.viewport(0,0,w,h);g.clearColor(...rgb("--bg"),1);g.clear(g.COLOR_BUFFER_BIT|g.DEPTH_BUFFER_BIT);
+    g.viewport(0,0,w,h);g.clearColor(...rgb("--bg"),1);g.clear(g.COLOR_BUFFER_BIT|g.DEPTH_BUFFER_BIT|g.STENCIL_BUFFER_BIT);
     const{a,e}=this,ce=Math.cos(e),se=Math.sin(e),ca=Math.cos(a),sa=Math.sin(a),f=[sa*ce,-ca*ce,se],r=[ca,sa,0],u=[-sa*se,ca*se,ce];
     const far=this.at.r*3.4*this.zoom,eye=this.at.t.map((v,j)=>v+f[j]*far),dot=v=>-(v[0]*eye[0]+v[1]*eye[1]+v[2]*eye[2]);
     const asp=w/h,z=Math.min(1,asp)*2.9,near=Math.max(far*.01,far-this.at.r*8),end=far+this.at.r*8,A=-(end+near)/(end-near),B=-2*end*near/(end-near),m=[];
     for(let i=0;i<4;i++){const q=i<3?[r[i],u[i],f[i]]:[dot(r),dot(u),dot(f)];m.push(q[0]*z/asp,q[1]*z,q[2]*A+(i==3?B:0),-q[2])}
-    g.uniformMatrix4fv(this.u.m,false,m);g.uniform3f(this.u.sun,...[0,1,2].map(j=>f[j]*.55+u[j]*.75-r[j]*.36));g.enableVertexAttribArray(0);
+    this.m=m;this.eyes={eye,r,u,f,z,asp};const cut=this.plane();g.uniform4f(this.u.cut,...cut);g.uniformMatrix4fv(this.u.m,false,m);g.uniform3f(this.u.sun,...[0,1,2].map(j=>f[j]*.55+u[j]*.75-r[j]*.36));g.enableVertexAttribArray(0);
     const old=rgb("--old"),fresh=rgb("--new"),ink=rgb("--edge");
     for(const p of this.parts){if(!p.on)continue;
-      g.uniform3f(this.u.by,...(p.by??[0,0,0]).map(v=>v*k));
+      const at=this.pose(p,t);g.uniform3f(this.u.by,...at.by);g.uniform3f(this.u.at,...at.at);g.uniform4f(this.u.spin,...at.spin);
       g.uniform4f(this.u.col,...(p.by?fresh:old),1);g.bindBuffer(g.ARRAY_BUFFER,p.t);g.vertexAttribPointer(0,3,g.FLOAT,false,0,0);g.drawArrays(g.TRIANGLES,0,p.n);
-      g.uniform4f(this.u.col,...ink,0);g.bindBuffer(g.ARRAY_BUFFER,p.e);g.vertexAttribPointer(0,3,g.FLOAT,false,0,0);g.drawArrays(g.LINES,0,p.m)}
-    if(move>this.at.r*.002||t<1)this.ask();
+      g.uniform4f(this.u.col,...ink,0);g.bindBuffer(g.ARRAY_BUFFER,p.e);g.vertexAttribPointer(0,3,g.FLOAT,false,0,0);g.drawArrays(g.LINES,0,p.m);
+      if(this.slice!=null)this.cap(p,p.by?fresh:old,cut)}
+    this.ruler();if(move>this.at.r*.002||t<1)this.ask();
   }
 }
 

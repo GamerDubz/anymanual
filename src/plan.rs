@@ -1,7 +1,11 @@
 //! Works out how to build a thing by taking it apart in thought: a part that slides away freely comes off, and the
 //! manual is that film run backwards.
 
+use crate::fit::{self, Body, Turn, Way};
 use crate::load::{Part, Tri, V, add, bounds, cross, dot, faces, mul, norm, own_box, sub};
+use crate::rules::{Joint, Rules};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
 
 /// All parts of one shape.
 #[derive(Clone, Debug)]
@@ -16,7 +20,7 @@ pub struct Kind {
     pub round: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Step {
     /// What is already in place.
     pub on: Vec<usize>,
@@ -24,12 +28,21 @@ pub struct Step {
     pub put: Vec<(Vec<usize>, V)>,
     /// Nothing slides together here: the parts lock into each other.
     pub tight: bool,
+    /// The grid saw no way; the real surfaces have one. How each of `put` turns as it comes off.
+    pub close: Option<Vec<Option<Turn>>>,
+    /// The joint of the plan that this step makes.
+    pub joint: Option<usize>,
+    /// Of a close step, the least room at the sides in mm.
+    pub play: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Plan {
     pub kinds: Vec<Kind>,
     pub steps: Vec<Step>,
+    pub joints: Vec<Joint>,
+    /// Rules that no order could keep.
+    pub broken: Vec<String>,
 }
 
 struct Shape {
@@ -421,6 +434,30 @@ struct Planner<'a> {
     wide: f32,
     /// Parts put on in one step at most.
     most: usize,
+    parts: &'a [Part],
+    rules: &'a Rules,
+    bodies: OnceCell<Vec<Body>>,
+    tries: Vec<OnceCell<[Vec<Way>; 3]>>,
+    /// How far a part gets past another: part, other, kind of way (3: a turn alone), number of the way.
+    known: RefCell<HashMap<(usize, usize, usize, usize), f32>>,
+    /// Groups of `rules.together` that cannot be put on as one.
+    split: RefCell<Vec<usize>>,
+    /// With so many parts left no order keeps the rules, so they are let go for one step.
+    loose: Cell<usize>,
+}
+
+/// Boxes of triangles opened for close looks in one plan. Beyond that the rest is left to the hands. The same on every computer.
+const LOOKS: u64 = 100_000_000;
+/// The same where there are many parts: one long thread among them is rare, and nobody should wait for it.
+const LOOKS_MANY: u64 = 30_000_000;
+/// Parts looked at closely when everything locks.
+const TRIED: usize = 24;
+
+/// A way off for some parts, and the joint it follows.
+struct Off {
+    parts: Vec<usize>,
+    way: Way,
+    joint: Option<usize>,
 }
 
 impl Planner<'_> {
@@ -465,6 +502,13 @@ impl Planner<'_> {
     fn build(&self, mut left: Set, deep: usize) -> Vec<Step> {
         let mut back = vec![];
         while left.len() > 1 {
+            if let Some((g, d)) = self.unit(&left).filter(|_| deep < 32) {
+                g.list().iter().for_each(|&i| left.del(i));
+                let mut s = self.build(g.clone(), deep + 1);
+                s.push(Step { on: left.list(), put: vec![(g.list(), self.w.dirs[d])], ..Default::default() });
+                back.push(s);
+                continue;
+            }
             let all = left.list();
             let whole = self.whole(&left);
             let biggest = all.iter().fold(0f32, |a, &i| a.max(self.vol[i]));
@@ -473,6 +517,9 @@ impl Planner<'_> {
                 let Some(d) = self.free(i, &left) else { continue };
                 let mut rest = left.clone();
                 rest.del(i);
+                if self.held(&[i], &rest) {
+                    continue;
+                }
                 // Small things first, then high ones; and what stays must hang together.
                 let apart = whole && !self.whole(&rest);
                 let s = self.vol[i] / biggest * 2.0 - self.mid[i][2] / self.high.max(1e-3) - self.w.dirs[d][2] * 0.5 + if apart { 8.0 } else { 0.0 };
@@ -490,7 +537,7 @@ impl Planner<'_> {
                     }
                     let mut rest = left.clone();
                     rest.del(j);
-                    let ok = !whole || self.whole(&rest) || !self.whole(&left);
+                    let ok = (!whole || self.whole(&rest) || !self.whole(&left)) && !self.held(&[j], &rest);
                     if let (Some(d), true) = (self.free(j, &left), ok) {
                         // Two halves that hold each other are not twins that go on together.
                         if self.w.touch[j].meets(&rest) || !whole {
@@ -500,23 +547,202 @@ impl Planner<'_> {
                     }
                 }
                 put.reverse();
-                back.push(vec![Step { on: left.list(), put, tight: false }]);
+                back.push(vec![Step { on: left.list(), put, ..Default::default() }]);
                 continue;
             }
             // No part comes off alone: look for a group that does.
             if let Some((g, d)) = self.group(&left).filter(|_| deep < 32) {
                 g.list().iter().for_each(|&i| left.del(i));
                 let mut s = self.build(g.clone(), deep + 1);
-                s.push(Step { on: left.list(), put: vec![(g.list(), self.w.dirs[d])], tight: false });
+                s.push(Step { on: left.list(), put: vec![(g.list(), self.w.dirs[d])], ..Default::default() });
                 back.push(s);
+                continue;
+            }
+            // The grid sees no way out: look at the surfaces themselves.
+            let off = self.close(&left);
+            if !off.is_empty() {
+                let mut steps = vec![];
+                let (mut put, mut turns, mut play) = (vec![], vec![], 2f32);
+                let joint = off[0].joint;
+                for o in &off {
+                    o.parts.iter().for_each(|&i| left.del(i));
+                }
+                for o in off.into_iter().rev() {
+                    for &i in &o.parts {
+                        for j in left.list() {
+                            let b = self.bodies();
+                            play = fit::play(&b[i], &b[j], o.way.dir, play);
+                        }
+                    }
+                    if o.parts.len() > 1 {
+                        let mut g = Set::new(self.kind.len());
+                        o.parts.iter().for_each(|&i| g.add(i));
+                        steps.extend(self.build(g, deep + 1));
+                    }
+                    put.push((o.parts, o.way.dir));
+                    turns.push(o.way.turn);
+                }
+                steps.push(Step { on: left.list(), put, close: Some(turns), joint, play: Some(play).filter(|p| *p < 2.0), ..Default::default() });
+                back.push(steps);
+                continue;
+            }
+            // Perhaps only the rules lock it: then they cannot be kept here, and the plan says so.
+            if self.loose.get() != left.len() && !(self.rules.before.is_empty() && self.rules.together.is_empty()) {
+                self.loose.set(left.len());
                 continue;
             }
             // Everything locks: take what is held least.
             let (i, d) = all.iter().flat_map(|&i| (0..self.w.dirs.len()).map(move |d| (i, d))).min_by(|a, b| (self.w.grip[a.1][a.0] + self.vol[a.0] / biggest * 0.1).total_cmp(&(self.w.grip[b.1][b.0] + self.vol[b.0] / biggest * 0.1))).unwrap();
             left.del(i);
-            back.push(vec![Step { on: left.list(), put: vec![(vec![i], self.w.dirs[d])], tight: true }]);
+            back.push(vec![Step { on: left.list(), put: vec![(vec![i], self.w.dirs[d])], tight: true, ..Default::default() }]);
         }
         back.into_iter().rev().flatten().collect()
+    }
+    /// Do the rules want these in place before something that stays, or not to go on alone?
+    fn held(&self, off: &[usize], stay: &Set) -> bool {
+        if off.len() + stay.len() == self.loose.get() {
+            return false;
+        }
+        self.rules.early(&|i| off.contains(&i), &|i| stay.has(i))
+            || self.rules.together.iter().enumerate().any(|(k, t)| !self.split.borrow().contains(&k) && t.iter().any(|i| off.contains(i)) && t.iter().any(|&i| stay.has(i)) && (0..self.kind.len()).any(|i| !t.contains(&i) && stay.has(i)))
+    }
+    /// A group that the rules want put on as one, and a way for it to leave.
+    fn unit(&self, left: &Set) -> Option<(Set, usize)> {
+        for (k, t) in self.rules.together.iter().enumerate() {
+            if self.split.borrow().contains(&k) || t.len() < 2 || t.len() >= left.len() || !t.iter().all(|&i| left.has(i)) {
+                continue;
+            }
+            let (mut g, mut rest) = (Set::new(self.kind.len()), left.clone());
+            t.iter().for_each(|&i| { g.add(i); rest.del(i) });
+            let free = |d: &usize| t.iter().all(|&i| !self.w.block[*d][i].meets(&rest));
+            match (0..self.w.dirs.len()).filter(free).max_by(|&a, &b| self.w.dirs[a][2].total_cmp(&self.w.dirs[b][2])) {
+                Some(d) if !self.rules.early(&|i| g.has(i), &|i| rest.has(i)) => return Some((g, d)),
+                // Something else may have to come off first.
+                _ if rest.list().iter().any(|&i| self.free(i, left).is_some() && !self.held(&[i], &{ let mut r = left.clone(); r.del(i); r })) => {}
+                _ => self.split.borrow_mut().push(k),
+            }
+        }
+        None
+    }
+    fn bodies(&self) -> &[Body] {
+        self.bodies.get_or_init(|| each(self.parts, Body::new))
+    }
+    fn tired(&self) -> bool {
+        self.bodies().iter().map(|b| b.work.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>() > if self.parts.len() > 24 { LOOKS_MANY } else { LOOKS }
+    }
+    /// mm that two parts may run into each other: round things made of flat faces always do a little.
+    fn slack(&self, a: &Body, b: &Body) -> f32 {
+        let thin = |b: &Body| (0..3).map(|k| b.bounds[1][k] - b.bounds[0][k]).fold(f32::MAX, f32::min);
+        if self.rules.slack > 0.0 { self.rules.slack } else { (thin(a).min(thin(b)) * 0.1).clamp(0.005, 0.1) }
+    }
+    /// Parts that leave in a way the grid could not see: alone or as the moving side of a joint, and their twins with them.
+    fn close(&self, left: &Set) -> Vec<Off> {
+        let n = left.len();
+        let b = self.bodies();
+        if self.tired() {
+            return vec![];
+        }
+        let without = |g: &[usize]| { let mut r = left.clone(); g.iter().for_each(|&i| r.del(i)); r };
+        // A joint says that its parts belong together, however they are drawn there.
+        for (k, j) in self.rules.joints.iter().enumerate() {
+            let g: Vec<usize> = j.child.iter().copied().filter(|&i| left.has(i)).collect();
+            let (rest, Some(axis)) = (without(&g), j.axis) else { continue };
+            if g.is_empty() || g.len() == n || g.len() < j.child.len() || !j.on.iter().any(|&i| rest.has(i)) || self.held(&g, &rest) {
+                continue;
+            }
+            let mut list: Vec<Way> = [axis, mul(axis, -1.0)].map(|dir| Way { turn: None, dir }).into();
+            if j.kind != "prismatic" {
+                for degrees in j.range.unwrap_or([-90.0, 90.0]).into_iter().filter(|a| a.abs() > 1.0 && a.abs() <= 360.0) {
+                    let turn = Some(Turn { at: j.at, axis, degrees, pitch: 0.0 });
+                    list.extend([axis, mul(axis, -1.0)].iter().chain(&self.w.dirs).map(|&dir| Way { turn, dir }));
+                }
+            }
+            let pairs: Vec<(usize, usize)> = g.iter().flat_map(|&i| rest.list().into_iter().filter(|q| !j.on.contains(q)).map(move |q| (i, q))).collect();
+            if let Some(&way) = list.iter().find(|w| pairs.iter().all(|&(i, q)| fit::clear(&b[i], &b[q], w, self.slack(&b[i], &b[q])))) {
+                return vec![Off { parts: g, way, joint: Some(k) }];
+            }
+        }
+        // Small and high ones first, as the grid does.
+        let whole = self.whole(left);
+        let mut all: Vec<(f32, usize)> = left.list().into_iter().filter_map(|i| {
+            let rest = without(&[i]);
+            let apart = whole && !self.whole(&rest);
+            (b[i].closed && !self.held(&[i], &rest)).then(|| (self.vol[i] * if apart { 100.0 } else { 1.0 }, i))
+        }).collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        all.truncate(TRIED);
+        for kind in 0..3 {
+            for &(_, i) in &all {
+                let Some(way) = self.way(i, &without(&[i]), kind) else { continue };
+                let mut o = vec![Off { parts: vec![i], way, joint: None }];
+                let mut rest = without(&[i]);
+                for j in left.list().into_iter().filter(|&j| j != i && self.kind[j] == self.kind[i]) {
+                    let mut r = rest.clone();
+                    r.del(j);
+                    if o.len() == self.most || r.len() == 0 || whole && !self.whole(&r) || self.held(&[j], &r) || !self.w.touch[j].meets(&r) {
+                        continue;
+                    }
+                    if let Some(way) = self.way(j, &r, kind) {
+                        o.push(Off { parts: vec![j], way, joint: None });
+                        rest = r;
+                    }
+                }
+                return o;
+            }
+        }
+        vec![]
+    }
+    /// The first way of a kind (straight, turned, threaded) that takes part i past all the others.
+    fn way(&self, i: usize, rest: &Set, kind: usize) -> Option<Way> {
+        let b = self.bodies();
+        let tries = self.tries[i].get_or_init(|| fit::ways(&self.parts[i], &self.w.dirs));
+        // What it touches is most likely to be in the way.
+        let mut others = rest.list();
+        others.sort_by_key(|&j| !self.w.touch[i].has(j));
+        // Asks once about each pair and way.
+        let ask = |key: (usize, usize, usize, usize), f: &dyn Fn() -> f32| {
+            if let Some(&r) = self.known.borrow().get(&key) {
+                return r;
+            }
+            if self.tired() {
+                // Unknown is no way out.
+                return if key.2 == 4 { 1.0 } else { 0.0 };
+            }
+            let r = f();
+            self.known.borrow_mut().insert(key, r);
+            r
+        };
+        let slack = |j: usize| self.slack(&b[i], &b[j]);
+        // Drawn into another by more than that, it goes nowhere. An open skin tells nothing, but only what is near matters.
+        let near = |j: usize| (0..3).all(|k| b[i].bounds[0][k] <= b[j].bounds[1][k] && b[j].bounds[0][k] <= b[i].bounds[1][k]);
+        if others.iter().any(|&j| near(j) && ask((i, j, 4, 0), &|| fit::stuck(&b[i], &b[j], slack(j)) as u8 as f32) > 0.0) {
+            return None;
+        }
+        for (k, w) in tries[kind].iter().enumerate() {
+            if kind == 2 {
+                // How far a thread turns depends on what is there, so nothing is kept.
+                let w = fit::unscrewed(&b[i], &others.iter().map(|&j| &b[j]).collect::<Vec<_>>(), *w);
+                if !self.tired() && others.iter().all(|&j| fit::clear(&b[i], &b[j], &w, slack(j))) {
+                    return Some(w);
+                }
+                continue;
+            }
+            // Most turned places do not let go either, and that shows sooner than a turn that jams.
+            if !others.iter().all(|&j| ask((i, j, kind, k), &|| fit::slides(&b[i], &b[j], w, slack(j)) as u8 as f32) > 0.0) {
+                continue;
+            }
+            // One sweep about each axis, each way round, tells of all angles.
+            if let Some(t) = w.turn {
+                let same = |v: &Way| v.turn.is_some_and(|v| v.at == t.at && v.axis == t.axis && (v.degrees > 0.0) == (t.degrees > 0.0));
+                let id = tries[kind].iter().position(same).unwrap();
+                let all = Turn { degrees: 180f32.copysign(t.degrees), ..t };
+                if !others.iter().all(|&j| ask((i, j, 3, id), &|| fit::turns(&b[i], &b[j], &all, slack(j))) >= t.degrees.abs() - 1e-3) {
+                    continue;
+                }
+            }
+            return Some(*w);
+        }
+        None
     }
     /// The smallest group that moves away as one: start with a part, add what blocks it, and what blocks that.
     fn group(&self, left: &Set) -> Option<(Set, usize)> {
@@ -535,7 +761,8 @@ impl Planner<'_> {
                     }
                 }
                 let (m, up) = (g.len(), self.w.dirs[d][2]);
-                if m < n && self.whole(&g) && best.as_ref().is_none_or(|b| (m, -up) < (b.0.len(), -self.w.dirs[b.1][2])) {
+                let kept = || { let mut r = left.clone(); g.list().iter().for_each(|&i| r.del(i)); self.held(&g.list(), &r) };
+                if m < n && self.whole(&g) && best.as_ref().is_none_or(|b| (m, -up) < (b.0.len(), -self.w.dirs[b.1][2])) && !kept() {
                     best = Some((g, d));
                 }
             }
@@ -545,6 +772,11 @@ impl Planner<'_> {
 }
 
 pub fn plan(parts: &[Part], most: usize) -> Plan {
+    plan_with(parts, most, &Rules::default())
+}
+
+/// Plans with what is known of joints and order.
+pub fn plan_with(parts: &[Part], most: usize, rules: &Rules) -> Plan {
     let shapes = each(parts, |p| shape(&p.tris));
     let kinds = kinds(parts, &shapes);
     let box_: Vec<[V; 2]> = parts.iter().map(|p| bounds(&p.tris)).collect();
@@ -555,7 +787,20 @@ pub fn plan(parts: &[Part], most: usize) -> Plan {
     let mut all = Set::new(n);
     (0..n).for_each(|i| all.add(i));
     let vol = shapes.iter().map(|s| (s.vol as f32).max(s.size[0] * s.size[1] * s.size[2] * 0.02)).collect();
-    let p = Planner { w: &w, kind, vol, mid: box_.iter().map(|b| mul(add(b[0], b[1]), 0.5)).collect(), high: box_.iter().fold(0.0, |a, b| a.max(b[1][2])), wide: box_.iter().flat_map(|b| (0..3).map(|k| b[1][k] - b[0][k])).fold(1e-3, f32::max), most: most.max(1) };
-    let steps = p.build(all, 0);
-    Plan { kinds, steps }
+    let p = Planner { w: &w, kind, vol, mid: box_.iter().map(|b| mul(add(b[0], b[1]), 0.5)).collect(), high: box_.iter().fold(0.0, |a, b| a.max(b[1][2])), wide: box_.iter().flat_map(|b| (0..3).map(|k| b[1][k] - b[0][k])).fold(1e-3, f32::max), most: most.max(1), parts, rules, bodies: OnceCell::new(), tries: (0..n).map(|_| OnceCell::new()).collect(), known: Default::default(), split: Default::default(), loose: Cell::new(0) };
+    let mut steps = p.build(all, 0);
+    let mut broken = vec![];
+    let said = |l: &[usize]| parts[l[0]].name.clone();
+    for (k, s) in steps.iter_mut().enumerate() {
+        let new: Vec<usize> = s.put.iter().flat_map(|p| p.0.iter().copied()).collect();
+        // The step that brings the two sides of a joint together makes it.
+        s.joint = s.joint.or_else(|| rules.joints.iter().position(|j| { let two = |a: &[usize], b: &[usize]| j.child.iter().any(|i| a.contains(i)) && j.on.iter().any(|i| b.contains(i)); two(&new, &s.on) || two(&s.on, &new) }));
+        for (a, b) in &rules.before {
+            if let (Some(i), Some(_)) = (a.iter().find(|i| new.contains(i)), b.iter().find(|i| s.on.contains(i))) {
+                broken.push(format!("step {}: {} goes on after {}", k + 1, parts[*i].name, said(b)));
+            }
+        }
+    }
+    broken.extend(p.split.borrow().iter().map(|&k| format!("{} cannot go on as one with what belongs to it", said(&rules.together[k]))));
+    Plan { kinds, steps, joints: rules.joints.clone(), broken }
 }

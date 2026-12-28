@@ -1,5 +1,6 @@
 //! Draws parts as clean line art: what is in front hides what is behind, down to single lines.
 
+use crate::fit::{Turn, spin};
 use crate::load::{Part, V, add, bounds, cross, dot, frame_of, mul, norm, pairs, sub, weld};
 
 /// Colours, by number: see `page::COLOURS`.
@@ -61,6 +62,10 @@ impl Solid {
         }));
         Solid { tris: p.tris.iter().copied().zip(normals).collect(), edges, bounds: bounds(&p.tris) }
     }
+    /// Both ends of every edge that is not flat.
+    pub fn edges(&self) -> impl Iterator<Item = (V, V)> {
+        self.edges.iter().map(|e| (e.a, e.b))
+    }
     /// Both ends of every edge that is always drawn.
     pub fn sharp(&self) -> impl Iterator<Item = V> {
         self.edges.iter().filter(|e| e.sharp).flat_map(|e| [e.a, e.b])
@@ -75,18 +80,29 @@ pub struct View {
 }
 impl View {
     /// Right, up, and towards the eye.
-    fn axes(self) -> [V; 3] {
+    pub fn axes(self) -> [V; 3] {
         let ((s, c), (st, ct)) = (self.turn.to_radians().sin_cos(), self.tilt.to_radians().sin_cos());
         [[c, s, 0.0], [-s * st, c * st, ct], [s * ct, -c * ct, st]]
     }
 }
 
-/// One part in a picture: which, moved by how much, and whether it is new.
+/// One part in a picture: which, turned and then moved by how much, and whether it is new.
 #[derive(Clone, Copy)]
 pub struct Item {
     pub part: usize,
     pub by: V,
     pub new: bool,
+    pub turn: Option<Turn>,
+}
+impl Item {
+    #[inline]
+    fn put(&self, v: V) -> V {
+        add(self.turn.map_or(v, |t| t.put(v, 1.0)), self.by)
+    }
+    #[inline]
+    fn face(&self, n: V) -> V {
+        self.turn.map_or(n, |t| spin(n, t.axis, t.degrees))
+    }
 }
 
 /// The picture area: a scale, and what lands in its middle.
@@ -104,7 +120,7 @@ impl Lens {
         for i in items {
             let s = &solids[i.part].bounds;
             for c in 0..8 {
-                let v: V = std::array::from_fn(|k| s[c >> k & 1][k] + i.by[k]);
+                let v: V = i.put(std::array::from_fn(|k| s[c >> k & 1][k]));
                 #[allow(clippy::needless_range_loop)]
                 for k in 0..2 {
                     let p = dot(v, ax[k]);
@@ -133,7 +149,7 @@ fn paint<const TRACK_NEW: bool>(solids: &[Solid], items: &[Item], l: &Lens, mark
     let mut new_pixels = if TRACK_NEW { vec![false; l.w * l.h] } else { Vec::new() };
     for (n, i) in items.iter().enumerate() {
         for (t, normal) in &solids[i.part].tris {
-            let q = t.map(|v| l.see(add(v, i.by)));
+            let q = t.map(|v| l.see(i.put(v)));
             let area = (q[1][0] - q[0][0]) * (q[2][1] - q[0][1]) - (q[1][1] - q[0][1]) * (q[2][0] - q[0][0]);
             if area.abs() < 1e-6 {
                 continue;
@@ -154,7 +170,7 @@ fn paint<const TRACK_NEW: bool>(solids: &[Solid], items: &[Item], l: &Lens, mark
             };
             let z = plane([q[0][2], q[1][2], q[2][2]]);
             let w = [plane([1.0, 0.0, 0.0]), plane([0.0, 1.0, 0.0]), plane([0.0, 0.0, 1.0])];
-            let m = mark(i, n, *normal);
+            let m = mark(i, n, i.face(*normal));
             for y in y0 as usize..=y1 as usize {
                 let py = y as f32 + 0.5;
                 // The stretch of this row inside all three sides.
@@ -222,12 +238,12 @@ pub fn picture<'a>(solids: &[Solid], items: &[Item], view: View, at: [f32; 2], (
     for new in [false, true] {
         for i in items.iter().filter(|i| i.new == new) {
             for e in &solids[i.part].edges {
-                let f = e.n.map(|n| dot(n, l.ax[2]));
+                let f = e.n.map(|n| dot(i.face(n), l.ax[2]));
                 // Sharp edges show wherever they are in sight, soft ones where the shape turns away.
                 if !(e.sharp || (f[0] > 0.0) != (f[1] > 0.0)) || f[0] < -1e-3 && f[1] < -1e-3 && e.n[0] != e.n[1] {
                     continue;
                 }
-                let (a, b) = (l.see(add(e.a, i.by)), l.see(add(e.b, i.by)));
+                let (a, b) = (l.see(i.put(e.a)), l.see(i.put(e.b)));
                 in_sight(&s, &l, a, b, |p, q| o.push(Op::Line(if new { 0.9 } else { 0.6 }, INK, false, vec![to(p), to(q)])));
             }
         }
@@ -413,4 +429,58 @@ pub fn best_view(solids: &[Solid], items: &[Item], ends: &[V], last: View) -> Vi
 pub fn lay_down(p: &Part) -> Part {
     let f = frame_of(&p.tris);
     Part { name: p.name.clone(), tris: p.tris.iter().map(|t| t.map(|v| [dot(v, f[0]), dot(v, f[1]), dot(v, f[2])])).collect() }
+}
+
+/// The cut through one part: its number, the loops, and whether they all close.
+pub type Cut = (usize, Vec<Vec<[f32; 2]>>, bool);
+
+/// A cut through parts: for each its number, loops where the plane meets it, and whether those close.
+/// The plane goes through `at` along `x` and `y`.
+pub fn section(parts: &[Part], which: &[usize], at: V, [x, y]: [V; 2]) -> Vec<Cut> {
+    let n = cross(x, y);
+    // A hair aside, so that the cut does not run along faces.
+    let off = dot(at, n) + 0.013;
+    let mut o = vec![];
+    for &i in which {
+        let mut ends: Vec<[[f32; 2]; 2]> = vec![];
+        for t in &parts[i].tris {
+            let d = t.map(|v| dot(v, n) - off);
+            let mut p = vec![];
+            for k in 0..3 {
+                let (a, b) = (k, (k + 1) % 3);
+                if (d[a] > 0.0) != (d[b] > 0.0) {
+                    // From the lower end, so that neighbours find the same point.
+                    let (a, b) = if d[a] < d[b] { (a, b) } else { (b, a) };
+                    let v = add(t[a], mul(sub(t[b], t[a]), d[a] / (d[a] - d[b])));
+                    p.push([dot(v, x), dot(v, y)]);
+                }
+            }
+            if p.len() == 2 && p[0] != p[1] {
+                ends.push([p[0], p[1]]);
+            }
+        }
+        if ends.is_empty() {
+            continue;
+        }
+        let key = |p: [f32; 2]| ((p[0] * 500.0).round() as i64, (p[1] * 500.0).round() as i64);
+        let mut from: std::collections::HashMap<_, Vec<usize>> = Default::default();
+        ends.iter().enumerate().for_each(|(i, e)| e.iter().for_each(|p| from.entry(key(*p)).or_default().push(i)));
+        let (mut used, mut loops, mut whole) = (vec![false; ends.len()], vec![], true);
+        for i in 0..ends.len() {
+            if std::mem::replace(&mut used[i], true) {
+                continue;
+            }
+            let mut l = ends[i].to_vec();
+            while key(l[0]) != key(l[l.len() - 1]) {
+                let end = key(l[l.len() - 1]);
+                let Some(&j) = from[&end].iter().find(|&&j| !used[j]) else { break };
+                used[j] = true;
+                l.push(if key(ends[j][0]) == end { ends[j][1] } else { ends[j][0] });
+            }
+            whole &= key(l[0]) == key(l[l.len() - 1]);
+            loops.push(l);
+        }
+        o.push((i, loops, whole));
+    }
+    o
 }

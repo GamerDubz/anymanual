@@ -1,6 +1,7 @@
 //! Reads 3D files into parts: STL, OBJ, 3MF, GLB and glTF.
 
 use crate::json::Json;
+use crate::rules::Joint;
 use crate::zip;
 use std::collections::HashMap;
 
@@ -62,13 +63,19 @@ pub struct How {
 
 /// Reads the parts of a model. `other` fetches a file that this one names.
 pub fn load(d: &[u8], how: How, other: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Vec<Part>, String> {
+    load_all(d, how, other).map(|x| x.0)
+}
+
+/// Reads the parts and the joints that the file names. Joints are read from glTF, as sand3d writes them.
+pub fn load_all(d: &[u8], how: How, other: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<(Vec<Part>, Vec<Joint>), String> {
+    let mut joints = vec![];
     // The unit and the axis each kind of file uses.
     let (mut parts, unit, up) = if d.starts_with(b"PK") {
         three_mf(d)?
     } else if d.starts_with(b"glTF") {
-        glb(d, other)?
+        glb(d, other, &mut joints)?
     } else if d.trim_ascii_start().starts_with(b"{") {
-        (gltf(d, vec![], other)?, 1000.0, 1)
+        (gltf(d, vec![], other, &mut joints)?, 1000.0, 1)
     } else if d.starts_with(b"ISO-10303") {
         return Err("this is a STEP file: export it as 3MF, GLB or OBJ from your CAD program, which keeps the parts apart".into());
     } else if let Some(p) = stl(d) {
@@ -76,6 +83,14 @@ pub fn load(d: &[u8], how: How, other: &dyn Fn(&str) -> Option<Vec<u8>>) -> Resu
     } else {
         (obj(d)?, 1.0, 2)
     };
+    let mut n = 0;
+    let at: Vec<Option<usize>> = parts.iter().map(|p| (!p.tris.is_empty()).then(|| { n += 1; n - 1 })).collect();
+    for j in &mut joints {
+        for l in [&mut j.child, &mut j.on] {
+            *l = l.iter().filter_map(|&i| at[i]).collect();
+        }
+    }
+    joints.retain(|j| !j.child.is_empty() && !j.on.is_empty());
     parts.retain(|p| !p.tris.is_empty());
     // One lump may hold many pieces that do not hang together.
     if parts.len() == 1 {
@@ -89,13 +104,20 @@ pub fn load(d: &[u8], how: How, other: &dyn Fn(&str) -> Option<Vec<u8>>) -> Resu
         return Err("the file has corners that are not numbers or are far too large".into());
     }
     let (unit, up) = (how.unit.unwrap_or(unit), how.up.unwrap_or(up));
-    for v in parts.iter_mut().flat_map(|p| &mut p.tris).flatten() {
-        *v = mul(if up == 1 { [v[0], -v[2], v[1]] } else { *v }, unit);
+    let stand = |v: V| if up == 1 { [v[0], -v[2], v[1]] } else { v };
+    for v in parts.iter_mut().flat_map(|p| &mut p.tris).flatten().chain(joints.iter_mut().map(|j| &mut j.at)) {
+        *v = mul(stand(*v), unit);
     }
     // Stand it on the floor.
     let low = parts.iter().flat_map(|p| &p.tris).flatten().fold(f32::MAX, |a, v| a.min(v[2]));
-    parts.iter_mut().flat_map(|p| &mut p.tris).flatten().for_each(|v| v[2] -= low);
-    Ok(parts)
+    parts.iter_mut().flat_map(|p| &mut p.tris).flatten().chain(joints.iter_mut().map(|j| &mut j.at)).for_each(|v| v[2] -= low);
+    for j in &mut joints {
+        j.axis = j.axis.map(|a| norm(stand(a)));
+        if j.kind == "prismatic" {
+            j.range = j.range.map(|r| r.map(|v| v * unit));
+        }
+    }
+    Ok((parts, joints))
 }
 
 fn stl(d: &[u8]) -> Option<Vec<Part>> {
@@ -268,7 +290,7 @@ fn three_mf(d: &[u8]) -> Result<(Vec<Part>, f32, usize), String> {
     Ok((parts, unit, 2))
 }
 
-fn glb(d: &[u8], other: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<(Vec<Part>, f32, usize), String> {
+fn glb(d: &[u8], other: &dyn Fn(&str) -> Option<Vec<u8>>, joints: &mut Vec<Joint>) -> Result<(Vec<Part>, f32, usize), String> {
     let (mut at, mut json, mut bin) = (12, &[][..], vec![]);
     while let Some(h) = d.get(at..at + 8) {
         let n = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
@@ -280,10 +302,10 @@ fn glb(d: &[u8], other: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<(Vec<Part>, 
         }
         at += 8 + n;
     }
-    Ok((gltf(json, bin, other)?, 1000.0, 1))
+    Ok((gltf(json, bin, other, joints)?, 1000.0, 1))
 }
 
-fn gltf(json: &[u8], bin: Vec<u8>, other: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Vec<Part>, String> {
+fn gltf(json: &[u8], bin: Vec<u8>, other: &dyn Fn(&str) -> Option<Vec<u8>>, joints: &mut Vec<Joint>) -> Result<Vec<Part>, String> {
     let j = std::str::from_utf8(json).ok().and_then(|t| Json::parse(t.trim_end_matches(['\0', ' ']))).ok_or("the glTF file is damaged")?;
     if let Some(x) = j.get("extensionsRequired").list().iter().filter_map(|x| x.str()).find(|x| x.contains("draco") || x.contains("meshopt")) {
         return Err(format!("this file is compressed with {x}: export it without compression"));
@@ -354,7 +376,7 @@ fn gltf(json: &[u8], bin: Vec<u8>, other: &dyn Fn(&str) -> Option<Vec<u8>>) -> R
         None => (0..nodes.len()).filter(|&i| !child[i]).collect(),
     };
     let mut todo: Vec<_> = roots.into_iter().rev().map(|n| (n, SAME, 0)).collect();
-    let mut parts = vec![];
+    let (mut parts, mut from, mut places) = (vec![], vec![], HashMap::new());
     while let Some((i, m, deep)) = todo.pop() {
         let n = &nodes[i];
         let f = |k: &str| n.get(k).list().iter().map(|v| v.num().unwrap_or(0.0) as f32).collect::<Vec<_>>();
@@ -372,12 +394,36 @@ fn gltf(json: &[u8], bin: Vec<u8>, other: &dyn Fn(&str) -> Option<Vec<u8>>) -> R
             ]
         };
         let m = both(&m, &own);
+        places.insert(i, m);
         if let Some(k) = int(n.get("mesh")) {
+            from.push(i);
             let name = n.get("name").str().or(j.get("meshes").list().get(k).and_then(|m| m.get("name").str())).unwrap_or("");
             parts.push(Part { name: name.into(), tris: place(&m, meshes.get(k).ok_or("the glTF file names a shape that is not there")?) });
         }
         if deep < 64 && todo.len() < 1 << 20 {
             todo.extend(kids(n).into_iter().rev().map(|c| (c, m, deep + 1)));
+        }
+    }
+    // A joint is a node of its own: what hangs under it moves on what it hangs on.
+    let joint = |i: usize| Some(nodes[i].get("extras").get("s3d_joint")).filter(|j| **j != Json::Null);
+    if (0..nodes.len()).any(|i| joint(i).is_some()) {
+        let mut up = vec![None; nodes.len()];
+        nodes.iter().enumerate().for_each(|(i, n)| kids(n).into_iter().for_each(|c| up[c] = Some(i)));
+        // The nodes above one, itself first. Files may be damaged, so not for ever.
+        let above = |i: usize| std::iter::successors(Some(i), |&i| up[i]).take(65).collect::<Vec<_>>();
+        for (i, node) in nodes.iter().enumerate() {
+            let (Some(j), Some(m)) = (joint(i), places.get(&i)) else { continue };
+            let Some(on) = above(i).into_iter().skip(1).find(|&k| joint(k).is_none()) else { continue };
+            let under = |k: usize, stop: bool| (0..from.len()).filter(|&p| { let a = above(from[p]); a.iter().position(|&x| x == k).is_some_and(|n| !stop || a[..n].iter().all(|&x| joint(x).is_none())) }).collect::<Vec<_>>();
+            let axis: Vec<f32> = j.get("axis").list().iter().filter_map(|v| v.num()).map(|v| v as f32).collect();
+            let axis = <V>::try_from(axis).ok().map(|a| turn(m, a)).filter(|a| dot(*a, *a) > 1e-20 && a.iter().all(|v| v.is_finite()));
+            let kind = j.get("type").str().unwrap_or("free").to_string();
+            let turns = matches!(kind.as_str(), "revolute" | "continuous");
+            let range = j.get("lower").num().zip(j.get("upper").num()).map(|(a, b)| [a as f32, b as f32].map(|v| if turns { v.to_degrees() } else { v }));
+            let name = j.get("name").str().or(node.get("name").str()).unwrap_or("joint").to_string();
+            if m[3].iter().all(|v| v.is_finite()) && !(axis.is_none() && turns) {
+                joints.push(Joint { name, kind, child: under(i, false), on: under(on, true), at: m[3], axis, range });
+            }
         }
     }
     Ok(parts)

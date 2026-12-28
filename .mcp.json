@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "anymanual": {
+      "command": "anymanual",
+      "args": [
+        "mcp",
+        "--local"
+      ]
+    }
+  }
+}

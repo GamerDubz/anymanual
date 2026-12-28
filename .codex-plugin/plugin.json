@@ -1,0 +1,24 @@
+{
+  "name": "anymanual",
+  "version": "1.1.0",
+  "description": "Turn a 3D model made of parts into an illustrated building manual.",
+  "author": {
+    "name": "GamerDubz"
+  },
+  "repository": "https://github.com/GamerDubz/anymanual",
+  "license": "MIT",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "AnyManual",
+    "shortDescription": "Assembly instructions from a 3D model",
+    "longDescription": "Finds the order in which the parts of a 3MF, GLB, OBJ or STL model go together, with hinges, twist locks and tight fits, and writes a manual as PDF, HTML or JSON.",
+    "developerName": "GamerDubz",
+    "category": "Design",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/GamerDubz/anymanual"
+  }
+}

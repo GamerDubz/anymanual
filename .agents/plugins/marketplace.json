@@ -1,0 +1,20 @@
+{
+  "name": "anymanual",
+  "interface": {
+    "displayName": "AnyManual"
+  },
+  "plugins": [
+    {
+      "name": "anymanual",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Design"
+    }
+  ]
+}

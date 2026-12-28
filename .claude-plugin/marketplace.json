@@ -1,0 +1,14 @@
+{
+  "name": "anymanual",
+  "description": "Turn a 3D model made of parts into an illustrated building manual.",
+  "owner": {
+    "name": "GamerDubz"
+  },
+  "plugins": [
+    {
+      "name": "anymanual",
+      "source": "./",
+      "description": "Turn a 3D model made of parts into an illustrated building manual."
+    }
+  ]
+}

@@ -20,6 +20,28 @@ function model(boxes) {
   ]).join("\n") + "\n");
 }
 
+// A cap with two lugs under the rim of a neck with two gaps: it comes off with a quarter turn, seen only by a close look.
+function twistLock() {
+  const n = 48, turn = 2 * Math.PI;
+  const near = (a, at, wide) => { const d = (((a - at) % (turn / 2)) + turn / 2) % (turn / 2); return Math.min(d, turn / 2 - d) < wide; };
+  const ring = (r, z) => Array.from({ length: n }, (_, i) => { const a = i / n * turn; return [r(a) * Math.cos(a), r(a) * Math.sin(a), z]; });
+  const square = (half) => (a) => half / Math.max(Math.abs(Math.cos(a)), Math.abs(Math.sin(a)));
+  const key = (a) => near(a, 0, 0.25) ? 14 : 10, gap = (a) => near(a, turn / 4, 0.35) ? 14.5 : 10.5;
+  let text = "", at = 0;
+  const solid = (name, rings, faces) => {
+    text += `o ${name}\n${rings.flat().map((v) => `v ${v.map((c) => c.toFixed(4)).join(" ")}`).join("\n")}\n`;
+    text += faces.map((f) => `f ${f.map((i) => i + at + 1).join(" ")}\n`).join("");
+    at += rings.length * n;
+  };
+  const wall = (a, b) => Array.from({ length: n }, (_, i) => { const j = (i + 1) % n; return [a * n + i, a * n + j, b * n + j, b * n + i]; });
+  solid("Neck", [ring(square(20), 0), ring(square(20), 30), ring(gap, 30), ring(gap, 20), ring(() => 14.5, 20), ring(() => 14.5, 0)],
+    [0, 1, 2, 3, 4, 5].flatMap((k) => wall(k, (k + 1) % 6)));
+  const round = Array.from({ length: n }, (_, i) => i);
+  solid("Plug", [ring(() => 8, 12), ring(key, 12), ring(key, 19.5), ring(() => 10, 19.5), ring(() => 10, 30.5), ring(() => 24, 30.5), ring(() => 24, 36)],
+    [[...round].reverse(), ...[0, 1, 2, 3, 4, 5].flatMap((k) => wall(k, k + 1)), round.map((i) => 6 * n + i)]);
+  return Buffer.from(text);
+}
+
 function wasmOutput(input, title, unit, up) {
   const titleBytes = Buffer.from(title);
   const data = Buffer.concat([titleBytes, input]);
@@ -40,13 +62,14 @@ const cases = [
     input: model([["Base", 0, 0, 0, 6, 5, 1], ["Cap", 2, 1, 1, 2, 2, 1]]),
     unit: 25.4, up: 2, flags: ["--unit", "in", "--up", "z"], parts: 2,
   },
+  { title: "Twist lock", input: twistLock(), unit: 0, up: 0, flags: [], parts: 2, turns: true },
   { title: "Single part", input: model([["Only", 0, 0, 0, 30, 20, 10]]), unit: 0, up: 0, flags: [] },
 ];
 const directory = mkdtempSync(join(tmpdir(), "anymanual-web-parity-"));
 const inputPath = join(directory, "model.obj");
 const outputs = ["json", "pdf", "html"].map((extension) => join(directory, `manual.${extension}`));
 try {
-  for (const { title, input, unit, up, flags, parts } of cases) {
+  for (const { title, input, unit, up, flags, parts, turns } of cases) {
     writeFileSync(inputPath, input);
     const result = spawnSync(binary, [inputPath, "--title", title, ...flags, ...outputs.flatMap((path) => ["-o", path])], {
       encoding: "utf8", timeout: 20000,
@@ -62,6 +85,7 @@ try {
     }
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(plan).parts, parts, title);
+    if (turns) assert.ok(JSON.parse(plan).steps[0].put[0].turn, `${title}: ${plan}`);
     for (const [i, data] of [plan, pdf, html].entries()) {
       assert.ok(data.equals(readFileSync(outputs[i])), `${title}: ${outputs[i]} differs`);
       unlinkSync(outputs[i]);

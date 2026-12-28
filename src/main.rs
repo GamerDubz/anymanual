@@ -6,7 +6,7 @@ use anymanual::load::{How, Part};
 use anymanual::mcp::Content;
 use anymanual::page::{self, Manual, manual};
 use anymanual::plan::Plan;
-use anymanual::{Options, http, mcp, read};
+use anymanual::{Options, check, http, mcp, read_with};
 use std::process::ExitCode;
 
 const HELP: &str = "anymanual: turns a 3D model made of parts into a building manual
@@ -18,6 +18,9 @@ const HELP: &str = "anymanual: turns a 3D model made of parts into a building ma
       --unit mm|cm|m|in|N        the unit of the model, when the file does not say
       --up y|z                   the axis that points up in the model
       --most N                   put at most N alike parts on in one step (8)
+      --rules FILE.json          joints, and what goes on before what; see anymanual spec
+  anymanual check MODEL          parts that run into each other, or nearly touch, as JSON
+      --near MM                  gaps up to this wide are listed (0.5)
   anymanual mcp [--local]        MCP server for AI agents; --local keeps it to files in this folder
   anymanual serve [HOST:PORT]    the web page on this computer (127.0.0.1:8091)
   anymanual spec                 what it reads and how it decides
@@ -25,7 +28,7 @@ const HELP: &str = "anymanual: turns a 3D model made of parts into a building ma
 Reads .stl, .obj, .3mf, .glb and .gltf. Exit code: 0 done, 2 something was wrong.
 ";
 
-const SPEC: &str = "Models
+const SPEC: &str = r#"Models
   .3mf .glb .gltf .obj   each object or node is a part, with its name
   .stl                   pieces that do not hang together are parts
   A file with a single object is taken apart the same way as an STL. STEP: export it as 3MF, GLB or OBJ first.
@@ -37,15 +40,25 @@ How the order is found
   hang together. The manual is this order backwards.
   Parts drawn into each other (a screw in a board without a hole) are taken as sitting in a hole.
   If nothing comes off alone, the smallest group that moves as one is built apart and then added.
-  If everything locks, the part held least is marked to be fitted by hand (by_hand in the JSON).
-  Only straight moves are tried: nothing is turned, bent or screwed in thought.
+  If everything locks, the real surfaces are looked at (close_fit in the JSON): slides at any angle of a face or a hole, a turn
+  of 15 to 180 degrees followed by a slide, and threads of common pitch, with 0.1 mm of give or less for small parts. play_mm is
+  the least room at the sides. Parts must be closed for that. Points and edges are tested, so look at the section in the manual.
+  If that fails too, the part held least is marked to be fitted by hand (by_hand in the JSON). Nothing is bent in thought.
   It does not know about glue, screws that are not in the model, or how heavy a thing is to hold.
+
+Joints and rules
+  Named joints in a glTF or GLB file, as sand3d writes them (s3d_joint), are read. The moving side goes on along the axis.
+  --rules FILE.json adds or replaces joints and sets the order. A name without its number means all parts that share it:
+  {"joints":[{"name":"hinge","child":"Door","on":"Frame","kind":"revolute","at":[5,5,10],"axis":[0,0,1],"range":[0,110]}],
+   "before":[["Dowel","Side"]], "together":[["Drawer","Handle"]], "slack_mm":0.2}
+  kind is revolute, continuous, prismatic, fixed or free. at is in mm as the plan has it: z up, standing on the floor.
+  before: the first goes on before the second. together: built apart and put on as one. rules_not_kept lists what could not be.
 
 Parts of the same shape share a letter. Mirror images are different parts.
 The cut list holds straight-sided pieces at least 60 mm long and 2 mm thick, by thickness, width and length.
-";
+"#;
 
-const TOOLS: &str = r#"[{"name":"make","description":"Make a building manual (PDF or HTML) from a 3D model made of parts (.stl .obj .3mf .glb .gltf). Works out the building order itself. Returns the plan as JSON: kinds of parts with sizes in mm, and steps.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"the model"},"out":{"type":"string","description":"file to write: .pdf, .html, .json, .csv (cut list) or .png (a picture for each step)"},"title":{"type":"string"},"unit":{"type":"string","description":"mm, cm, m, in, or mm in one unit"},"up":{"type":"string","enum":["y","z"]},"most":{"type":"integer","description":"most alike parts in one step"}},"required":["path","out"]}},{"name":"plan","description":"Work out how to build a 3D model without writing a file: kinds of parts with sizes in mm, and steps. With step, also returns a picture of that step; step 0 is the finished thing.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"step":{"type":"integer"},"unit":{"type":"string"},"up":{"type":"string","enum":["y","z"]},"most":{"type":"integer"}},"required":["path"]},"annotations":{"readOnlyHint":true}},{"name":"spec","description":"What it reads and how it decides","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}}]"#;
+const TOOLS: &str = r#"[{"name":"make","description":"Make a building manual (PDF or HTML) from a 3D model made of parts (.stl .obj .3mf .glb .gltf). Works out the building order itself. Returns the plan as JSON: kinds of parts with sizes in mm, and steps.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"the model"},"out":{"type":"string","description":"file to write: .pdf, .html, .json, .csv (cut list) or .png (a picture for each step)"},"title":{"type":"string"},"unit":{"type":"string","description":"mm, cm, m, in, or mm in one unit"},"up":{"type":"string","enum":["y","z"]},"most":{"type":"integer","description":"most alike parts in one step"},"rules":{"type":"object","description":"joints, before, together, slack_mm; see spec"}},"required":["path","out"]}},{"name":"plan","description":"Work out how to build a 3D model without writing a file: kinds of parts with sizes in mm, and steps. With step, also returns a picture of that step; step 0 is the finished thing.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"step":{"type":"integer"},"unit":{"type":"string"},"up":{"type":"string","enum":["y","z"]},"most":{"type":"integer"},"rules":{"type":"object","description":"joints, before, together, slack_mm; see spec"},"clearance":{"type":"boolean","description":"also list parts that run into each other or nearly touch, in mm"}},"required":["path"]},"annotations":{"readOnlyHint":true}},{"name":"spec","description":"What it reads and how it decides","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}}]"#;
 
 const PAGE: &str = include_str!("../web/index.html");
 const WASM: &[u8] = include_bytes!("../web/anymanual.wasm");
@@ -70,12 +83,12 @@ fn choose(o: &mut Options, k: &str, v: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn open(path: &str, o: Options) -> Result<(Vec<Part>, Plan), String> {
+fn open(path: &str, o: Options, rules: Option<&str>) -> Result<(Vec<Part>, Plan), String> {
     let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let dir = std::path::Path::new(path).parent().map(|p| p.to_path_buf()).unwrap_or_default();
     // A .gltf may name files next to it, and only those.
     let near = |n: &str| (!n.contains(['/', '\\', ':'])).then(|| std::fs::read(dir.join(n.replace("%20", " "))).ok()).flatten();
-    read(&data, o, &near).map_err(|e| format!("{path}: {e}"))
+    read_with(&data, o, &near, rules).map_err(|e| format!("{path}: {e}"))
 }
 
 fn stem(path: &str) -> String {
@@ -129,7 +142,8 @@ fn agent(only_local: bool) {
                 choose(&mut o, k, &a.get(k).str().map_or(a.get(k).to_string(), String::from))?;
             }
         }
-        let (parts, plan) = open(path, o)?;
+        let rules = (*a.get("rules") != Json::Null).then(|| a.get("rules").to_string());
+        let (parts, plan) = open(path, o, rules.as_deref())?;
         let title = a.get("title").str().map_or_else(|| stem(path), String::from);
         let mut answer = vec![];
         if name == "make" {
@@ -137,6 +151,9 @@ fn agent(only_local: bool) {
             answer.push(Content::Text(format!("wrote {}", names.join(", "))));
         }
         answer.push(Content::Text(page::json(&plan)));
+        if *a.get("clearance") == Json::Bool(true) {
+            answer.push(Content::Text(check(&parts, 0.5)));
+        }
         if let (Some(n), "plan") = (a.get("step").num(), name) {
             let m = manual(&parts, &plan, &title);
             answer.push(Content::Png(match n as usize {
@@ -178,19 +195,37 @@ fn cli(args: Vec<String>) -> Result<(), String> {
             let addr = args.get(1).map_or("127.0.0.1:8091", |s| s);
             http::serve(addr, answer).map_err(|e| format!("{addr}: {e}"))?;
         }
+        Some("check") => {
+            let (mut o, mut near, mut model) = (Options::default(), 0.5f32, None);
+            let mut it = args.into_iter().skip(1);
+            while let Some(a) = it.next() {
+                let mut next = || it.next().ok_or(format!("{a} needs a value"));
+                match a.as_str() {
+                    "--near" => near = next()?.parse().ok().filter(|n| (0.0..=100.0).contains(n)).ok_or("--near takes mm, up to 100")?,
+                    "--unit" | "--up" => choose(&mut o, &a[2..], &next()?)?,
+                    _ if a.starts_with('-') || model.is_some() => return Err(format!("anymanual check takes one model, --near, --unit and --up, not {a}")),
+                    _ => model = Some(a),
+                }
+            }
+            println!("{}", check(&open(&model.ok_or("name a model")?, o, None)?.0, near));
+        }
         _ => return make(args),
     }
     Ok(())
 }
 
 fn make(args: Vec<String>) -> Result<(), String> {
-    let (mut o, mut model, mut outs, mut title) = (Options::default(), None, vec![], None);
+    let (mut o, mut model, mut outs, mut title, mut rules) = (Options::default(), None, vec![], None, None);
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         let mut next = || it.next().ok_or(format!("{a} needs a value"));
         match a.as_str() {
             "-o" | "--out" => outs.push(next()?),
             "--title" => title = Some(next()?),
+            "--rules" => {
+                let f = next()?;
+                rules = Some(std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?);
+            }
             "--unit" | "--up" | "--most" => choose(&mut o, &a[2..], &next()?)?,
             _ if a.starts_with('-') => return Err(format!("no option {a}; see anymanual --help")),
             _ if model.is_some() => return Err("one model at a time".into()),
@@ -201,7 +236,7 @@ fn make(args: Vec<String>) -> Result<(), String> {
     if outs.is_empty() {
         outs.push(std::path::Path::new(&model).with_extension("pdf").to_string_lossy().into());
     }
-    let (parts, plan) = open(&model, o)?;
+    let (parts, plan) = open(&model, o, rules.as_deref())?;
     let title = title.unwrap_or_else(|| stem(&model));
     // The plan and the cut list need no drawings.
     let drawn = outs.iter().any(|o| !o.ends_with(".json") && !o.ends_with(".csv"));
@@ -213,6 +248,11 @@ fn make(args: Vec<String>) -> Result<(), String> {
     }
     let hand = plan.steps.iter().filter(|s| s.tight).count();
     println!("{} parts of {} kinds, {} steps", parts.len(), plan.kinds.len(), plan.steps.len());
+    let close = plan.steps.iter().filter(|s| s.close.is_some()).count();
+    if close > 0 {
+        println!("{close} of the steps are close fits or turns, found by looking at the surfaces");
+    }
+    plan.broken.iter().for_each(|b| println!("a rule could not be kept: {b}"));
     if hand > 0 {
         println!("{hand} of the steps lock together and are marked to be fitted by hand: check them");
     }

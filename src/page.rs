@@ -1,9 +1,10 @@
 //! Lays the manual out on pages, and writes pages as PDF, SVG and PNG.
 
-use crate::draw::{ARROW, INK, Item, Op, PAPER, SOFT, Solid, View, best_view, lay_down, picture};
+use crate::draw::{ARROW, INK, Item, NEW, OLD, Op, PAPER, SOFT, Solid, View, best_view, lay_down, picture, section};
+use crate::fit::Turn;
 use crate::json::quote;
-use crate::load::{Part, V, add, dot, mul, sub};
-use crate::plan::{Kind, Plan, Step, each};
+use crate::load::{Part, V, add, cross, dot, mul, norm, sub};
+use crate::plan::{Kind, Plan, Step, each, frame};
 use crate::png;
 
 pub const COLOURS: [[u8; 3]; 10] = [[28, 32, 36], [104, 112, 118], [255, 255, 255], [244, 244, 242], [230, 231, 229], [255, 222, 150], [250, 204, 112], [234, 180, 78], [200, 62, 30], [255, 255, 255]];
@@ -77,15 +78,19 @@ fn step_picture(solids: &[Solid], s: &Step, last: &mut View, at: [f32; 2], area:
     let every: Vec<usize> = s.on.iter().chain(s.put.iter().flat_map(|p| &p.0)).copied().collect();
     let all = around(&every);
     let big = dot(sub(all[1], all[0]), sub(all[1], all[0])).sqrt();
-    let mut items: Vec<Item> = s.on.iter().map(|&part| Item { part, by: [0.0; 3], new: false }).collect();
-    let mut arrows = vec![];
-    for (g, d) in &s.put {
+    let mut items: Vec<Item> = s.on.iter().map(|&part| Item { part, by: [0.0; 3], new: false, turn: None }).collect();
+    let (mut arrows, mut curls) = (vec![], vec![]);
+    for (n, (g, d)) in s.put.iter().enumerate() {
+        let turn = s.close.as_ref().and_then(|c| c[n]);
         let b = around(g);
         let half = mul(sub(b[1], b[0]), 0.5);
         let long = (half[0] * d[0]).abs() + (half[1] * d[1]).abs() + (half[2] * d[2]).abs();
         // Far enough to see where it goes, near enough to see what it is.
         let by = (long * 2.0 * 1.15).clamp(big * 0.1, big * 0.34);
-        items.extend(g.iter().map(|&part| Item { part, by: mul(*d, by), new: true }));
+        items.extend(g.iter().map(|&part| Item { part, by: mul(*d, by), new: true, turn: turn.filter(|t| t.pitch == 0.0) }));
+        if let Some(t) = turn {
+            curls.push((t, b, mul(*d, by)));
+        }
         // From the end that goes in first to where that end will be.
         let end = add(mul(add(b[0], b[1]), 0.5), mul(*d, -long));
         arrows.push((add(end, mul(*d, by)), end));
@@ -109,6 +114,134 @@ fn step_picture(solids: &[Solid], s: &Step, last: &mut View, at: [f32; 2], area:
         o.push(Op::Line(1.1, ARROW, true, vec![a, neck]));
         o.push(Op::Fill(ARROW, vec![vec![b, [neck[0] - uy * h * 0.42, neck[1] + ux * h * 0.42], [neck[0] + uy * h * 0.42, neck[1] - ux * h * 0.42]]]));
     }
+    // An arc around the axis, the way it is turned in, on the side that is seen.
+    for (t, b, by) in curls {
+        let [x, y, _] = frame(t.axis);
+        let c: [V; 8] = std::array::from_fn(|i| std::array::from_fn(|k| b[i >> k & 1][k]));
+        let off = |v: &V| { let d = sub(*v, t.at); let d = sub(d, mul(t.axis, dot(d, t.axis))); dot(d, d).sqrt() };
+        let r = c.iter().map(off).fold(0.0, f32::max) * 0.8;
+        let up = c.iter().map(|v| dot(sub(*v, t.at), t.axis)).sum::<f32>() / 8.0;
+        // Not so far that it goes round the back.
+        let sweep = if t.pitch != 0.0 { 200.0 } else { t.degrees.abs().clamp(35.0, 200.0) } * -t.degrees.signum();
+        let [_, _, eye] = v.axes();
+        let from = dot(eye, y).atan2(dot(eye, x)).to_degrees() - sweep / 2.0;
+        let l: Vec<[f32; 2]> = (0..=72).map(|i| { let (s, c) = (from + sweep * i as f32 / 72.0).to_radians().sin_cos(); see(add(add(add(t.at, mul(t.axis, up)), by), add(mul(x, r * c), mul(y, r * s)))) }).map(|p| [p[0].clamp(at[0], at[0] + area.0), p[1].clamp(at[1], at[1] + area.1)]).collect();
+        let (a, b) = (l[68], l[72]);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len = dx.hypot(dy).max(1e-3);
+        let (ux, uy, h) = (dx / len, dy / len, 7.0);
+        o.push(Op::Line(1.4, ARROW, false, l[..=69].to_vec()));
+        o.push(Op::Fill(ARROW, vec![vec![b, [b[0] - ux * h - uy * h * 0.45, b[1] - uy * h + ux * h * 0.45], [b[0] - ux * h + uy * h * 0.45, b[1] - uy * h - ux * h * 0.45]]]));
+    }
+}
+
+/// Is a step worth a cut through it? Where parts turn, fit closely, or lock.
+pub fn cut_open(s: &Step) -> bool {
+    s.tight || s.close.is_some()
+}
+
+/// A cut through what a step puts on, in place, with how far it reaches in and how wide it is.
+pub fn section_picture(parts: &[Part], solids: &[Solid], s: &Step, at: [f32; 2], area: (f32, f32), o: &mut Page) {
+    let (g, d) = &s.put[0];
+    let b = g.iter().fold([[f32::MAX; 3], [f32::MIN; 3]], |b, &i| { let s = &solids[i].bounds; [std::array::from_fn(|k| b[0][k].min(s[0][k])), std::array::from_fn(|k| b[1][k].max(s[1][k]))] });
+    let turn = s.close.as_ref().and_then(|c| c[0]);
+    let mid = turn.map_or(mul(add(b[0], b[1]), 0.5), |t| { let m = sub(mul(add(b[0], b[1]), 0.5), t.at); add(t.at, mul(t.axis, dot(m, t.axis))) });
+    // The way in runs down the picture; the cut shows the wider side.
+    let [p, q, _] = frame(*d);
+    let half = mul(sub(b[1], b[0]), 0.5);
+    let wide = |v: V| (half[0] * v[0]).abs() + (half[1] * v[1]).abs() + (half[2] * v[2]).abs();
+    let across = if wide(p) >= wide(q) { p } else { q };
+    let ax = [across, norm(cross(cross(across, *d), across))];
+    let which: Vec<usize> = s.on.iter().chain(g).copied().collect();
+    let cut = section(parts, &which, mid, ax);
+    // As large as the new part, with some room to see what holds it.
+    let (w, h) = (wide(ax[0]).max(1e-3), wide(ax[1]).max(1e-3));
+    let k = ((area.0 - 34.0) / (w * 2.9)).min((area.1 - 34.0) / (h * 2.5));
+    let m = [dot(mul(add(b[0], b[1]), 0.5), ax[0]), dot(mul(add(b[0], b[1]), 0.5), ax[1])];
+    let c = [at[0] + (area.0 - 22.0) / 2.0, at[1] + (area.1 - 20.0) / 2.0];
+    let to = |v: [f32; 2]| [c[0] + (v[0] - m[0]) * k, c[1] - (v[1] - m[1]) * k];
+    let frame = [[at[0], at[1]], [at[0] + area.0 - 22.0, at[1] + area.1 - 20.0]];
+    for (i, loops, whole) in &cut {
+        let new = g.contains(i);
+        let l: Vec<Vec<[f32; 2]>> = loops.iter().map(|l| clip(&l.iter().map(|v| to(*v)).collect::<Vec<_>>(), frame)).filter(|l| l.len() > 2).collect();
+        if *whole && !l.is_empty() {
+            o.push(Op::Fill(if new { NEW + 1 } else { OLD + 2 }, l.clone()));
+        }
+        o.extend(l.into_iter().map(|mut l| { l.push(l[0]); Op::Line(if new { 0.9 } else { 0.6 }, INK, false, l) }));
+    }
+    // How far in: the stretch that lies beside parts already there.
+    let e = |i: usize| parts[i].tris.iter().flatten().fold([f32::MAX, f32::MIN], |r, v| [r[0].min(dot(*v, ax[1])), r[1].max(dot(*v, ax[1]))]);
+    let near = |i: &&usize| (0..3).all(|k| solids[**i].bounds[0][k] <= b[1][k] && b[0][k] <= solids[**i].bounds[1][k]);
+    let (lo, hi) = (m[1] - h, m[1] + h);
+    let top = s.on.iter().filter(near).map(|&i| e(i)[1]).fold(f32::MIN, f32::max).min(hi);
+    let bar = |o: &mut Page, a: [f32; 2], b: [f32; 2]| {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let l = dx.hypot(dy).max(1e-3);
+        let t = [-dy / l * 3.0, dx / l * 3.0];
+        o.push(Op::Line(0.6, SOFT, false, vec![a, b]));
+        [a, b].iter().for_each(|p| o.push(Op::Line(0.6, SOFT, false, vec![[p[0] - t[0], p[1] - t[1]], [p[0] + t[0], p[1] + t[1]]])));
+    };
+    let edge = at[0] + area.0 - 14.0;
+    if top - lo > 0.05 {
+        bar(o, [edge, to([0.0, top])[1]], [edge, to([0.0, lo])[1]]);
+    }
+    let low = at[1] + area.1 - 14.0;
+    bar(o, [to([m[0] - w, 0.0])[0], low], [to([m[0] + w, 0.0])[0], low]);
+    let mut said = vec![format!("{} mm wide", mm(w * 2.0))];
+    if top - lo > 0.05 {
+        said.push(format!("{} mm deep", mm(top - lo)));
+    }
+    if let Some(p) = s.play {
+        said.push(if p < 0.05 { "no play".into() } else { format!("{p:.2} mm play") });
+    }
+    put(o, at[0], at[1] + area.1 - 1.0, 8.0, false, SOFT, &fit(&said.join(", "), 8.0, area.0));
+}
+
+/// The part of a closed line inside a box.
+fn clip(l: &[[f32; 2]], b: [[f32; 2]; 2]) -> Vec<[f32; 2]> {
+    let mut l = l.to_vec();
+    if l.len() > 1 && l[0] == l[l.len() - 1] {
+        l.pop();
+    }
+    for (k, side, sign) in [(0, b[0][0], 1.0), (0, b[1][0], -1.0), (1, b[0][1], 1.0), (1, b[1][1], -1.0)] {
+        let mut o = vec![];
+        for i in 0..l.len() {
+            let (p, q) = (l[i], l[(i + 1) % l.len()]);
+            let (u, v) = ((p[k] - side) * sign, (q[k] - side) * sign);
+            if u >= 0.0 {
+                o.push(p);
+            }
+            if (u >= 0.0) != (v >= 0.0) {
+                let f = u / (u - v);
+                o.push([p[0] + (q[0] - p[0]) * f, p[1] + (q[1] - p[1]) * f]);
+            }
+        }
+        l = o;
+    }
+    l
+}
+
+/// What to do in a step, where the picture alone would leave a doubt.
+pub fn say(s: &Step, plan: &Plan) -> String {
+    let joint = s.joint.map(|j| format!(" This makes the joint {}.", plan.joints[j].name.replace('_', " "))).unwrap_or_default();
+    let turn = |t: &Turn, d: V| {
+        // Seen by whoever puts it on, who looks along the way in.
+        let clock = if t.degrees * dot(t.axis, d) > 0.0 { "clockwise" } else { "counterclockwise" };
+        let n = t.degrees.abs();
+        if t.pitch != 0.0 { format!("Screw it in {clock}, about {} turns.", mm((n / 36.0).round() / 10.0)) } else { format!("Push it in, then turn it {n:.0} degrees {clock}.") }
+    };
+    let t = if s.tight {
+        "These parts lock into each other: fit them together by hand.".into()
+    } else if let Some(Some(t)) = s.close.as_ref().map(|c| c[0]) {
+        turn(&t, s.put[0].1)
+    } else if s.close.is_some() {
+        "A close fit: push it straight in.".into()
+    } else if s.put.iter().any(|g| g.0.len() > 1) {
+        "Put the two assemblies together.".into()
+    } else {
+        String::new()
+    };
+    (t + &joint).trim().to_string()
 }
 
 pub struct Manual {
@@ -124,7 +257,7 @@ pub const STEP: [f32; 2] = [511.0, 300.0];
 pub fn manual(parts: &[Part], plan: &Plan, title: &str) -> Manual {
     let solids = each(parts, Solid::new);
     let n: usize = parts.len();
-    let all: Vec<Item> = (0..n).map(|part| Item { part, by: [0.0; 3], new: false }).collect();
+    let all: Vec<Item> = (0..n).map(|part| Item { part, by: [0.0; 3], new: false, turn: None }).collect();
     let front = View { turn: -35.0, tilt: 28.0 };
     let mut pages = vec![];
 
@@ -144,7 +277,7 @@ pub fn manual(parts: &[Part], plan: &Plan, title: &str) -> Manual {
     let thumbs: Vec<Page> = each(&plan.kinds, |k| {
         let s = [Solid::new(&lay_down(&parts[k.parts[0]]))];
         let mut o = vec![];
-        let _ = picture(&s, &[Item { part: 0, by: [0.0; 3], new: false }], View { turn: -30.0, tilt: 32.0 }, [0.0; 2], (cell[0] - 24.0, 88.0), f32::MAX, &mut o);
+        let _ = picture(&s, &[Item { part: 0, by: [0.0; 3], new: false, turn: None }], View { turn: -30.0, tilt: 32.0 }, [0.0; 2], (cell[0] - 24.0, 88.0), f32::MAX, &mut o);
         o
     });
     for (c, chunk) in plan.kinds.chunks(across * down).enumerate() {
@@ -197,7 +330,15 @@ pub fn manual(parts: &[Part], plan: &Plan, title: &str) -> Manual {
     let runs: Vec<&[Step]> = plan.steps.chunks(plan.steps.len().div_ceil(8).max(4)).collect();
     let steps: Vec<Page> = each(&runs, |r| {
         let mut last = front;
-        r.iter().map(|s| { let mut o = vec![]; step_picture(&solids, s, &mut last, [0.0; 2], (STEP[0], STEP[1]), &mut o); o }).collect::<Vec<_>>()
+        r.iter().map(|s| {
+            let mut o = vec![];
+            let side = if cut_open(s) { 170.0 } else { 0.0 };
+            step_picture(&solids, s, &mut last, [0.0; 2], (STEP[0] - side, STEP[1]), &mut o);
+            if side > 0.0 {
+                section_picture(parts, &solids, s, [STEP[0] - side + 12.0, 60.0], (side - 12.0, 190.0), &mut o);
+            }
+            o
+        }).collect::<Vec<_>>()
     }).into_iter().flatten().collect();
     let half = (SIZE[1] - 2.0 * EDGE) / 2.0;
     for (c, two) in steps.chunks(2).enumerate() {
@@ -226,11 +367,7 @@ pub fn manual(parts: &[Part], plan: &Plan, title: &str) -> Manual {
                 put(&mut p, x + 52.0, y + 24.0, 12.0, true, INK, &format!("{}  {n}x", letter(k)));
                 x += 96.0;
             }
-            if step.tight {
-                put(&mut p, EDGE, y + 52.0, 9.0, false, SOFT, "These parts lock into each other: fit them together by hand.");
-            } else if step.put.iter().any(|g| g.0.len() > 1) {
-                put(&mut p, EDGE, y + 52.0, 9.0, false, SOFT, "Put the two assemblies together.");
-            }
+            put(&mut p, EDGE, y + 52.0, 9.0, false, SOFT, &fit(&say(step, plan), 9.0, inner));
         }
         if two.len() == 1 {
             // The finished thing fills the empty half.
@@ -475,14 +612,44 @@ pub fn json(plan: &Plan) -> String {
     plan.kinds.iter().enumerate().for_each(|(k, v)| v.parts.iter().for_each(|&i| { kind.insert(i, k); }));
     let list = |l: &[usize]| l.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
     let kinds: Vec<_> = plan.kinds.iter().enumerate().map(|(i, k)| format!(r#"{{"id":"{}","name":{},"count":{},"size_mm":[{:.1},{:.1},{:.1}],"round":{},"cut":{},"parts":[{}]}}"#, letter(i), quote(&k.name), k.parts.len(), k.size[0], k.size[1], k.size[2], k.round, sawn(k), list(&k.parts))).collect();
+    let v = |v: V| { let r = v.map(|c| (c * 100.0).round() / 100.0 + 0.0); format!("[{:.2},{:.2},{:.2}]", r[0], r[1], r[2]) };
     let steps: Vec<_> = plan
         .steps
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            let put: Vec<_> = s.put.iter().map(|(g, d)| format!(r#"{{"parts":[{}],"kinds":[{}],"push":[{:.2},{:.2},{:.2}]}}"#, list(g), g.iter().map(|i| format!("\"{}\"", letter(kind[i]))).collect::<Vec<_>>().join(","), 0.0 - d[0], 0.0 - d[1], 0.0 - d[2])).collect();
-            format!(r#"{{"step":{},"onto":[{}],"put":[{}],"by_hand":{}}}"#, i + 1, list(&s.on), put.join(","), s.tight)
+            let put: Vec<_> = s.put.iter().enumerate().map(|(n, (g, d))| {
+                // Pushed in first, then turned: the other way round from coming off.
+                let turn = s.close.as_ref().and_then(|c| c[n]).map(|t| format!(r#","turn":{{"at":{},"axis":{},"degrees":{:.0},"pitch_mm":{}}}"#, v(t.at), v(t.axis), 0.0 - t.degrees, t.pitch)).unwrap_or_default();
+                format!(r#"{{"parts":[{}],"kinds":[{}],"push":[{:.2},{:.2},{:.2}]{turn}}}"#, list(g), g.iter().map(|i| format!("\"{}\"", letter(kind[i]))).collect::<Vec<_>>().join(","), 0.0 - d[0], 0.0 - d[1], 0.0 - d[2])
+            }).collect();
+            let mut more = String::new();
+            if s.close.is_some() {
+                more += ",\"close_fit\":true";
+            }
+            if let Some(p) = s.play {
+                more += &format!(",\"play_mm\":{p:.2}");
+            }
+            if let Some(j) = s.joint {
+                more += &format!(",\"joint\":{}", quote(&plan.joints[j].name));
+            }
+            if s.close.is_some() || s.tight || s.joint.is_some() {
+                more += &format!(",\"say\":{}", quote(&say(s, plan)));
+            }
+            format!(r#"{{"step":{},"onto":[{}],"put":[{}],"by_hand":{}{more}}}"#, i + 1, list(&s.on), put.join(","), s.tight)
         })
         .collect();
-    format!(r#"{{"parts":{},"kinds":[{}],"steps":[{}]}}"#, plan.kinds.iter().map(|k| k.parts.len()).sum::<usize>(), kinds.join(","), steps.join(","))
+    let mut more = String::new();
+    if !plan.joints.is_empty() {
+        let l: Vec<_> = plan.joints.iter().map(|j| {
+            let axis = j.axis.map_or("null".into(), v);
+            let range = j.range.map_or("null".into(), |r| format!("[{:.1},{:.1}]", r[0] + 0.0, r[1] + 0.0));
+            format!(r#"{{"name":{},"kind":{},"child":[{}],"on":[{}],"at":{},"axis":{axis},"range":{range}}}"#, quote(&j.name), quote(&j.kind), list(&j.child), list(&j.on), v(j.at))
+        }).collect();
+        more += &format!(",\"joints\":[{}]", l.join(","));
+    }
+    if !plan.broken.is_empty() {
+        more += &format!(",\"rules_not_kept\":[{}]", plan.broken.iter().map(|b| quote(b)).collect::<Vec<_>>().join(","));
+    }
+    format!(r#"{{"parts":{},"kinds":[{}],"steps":[{}]{more}}}"#, plan.kinds.iter().map(|k| k.parts.len()).sum::<usize>(), kinds.join(","), steps.join(","))
 }

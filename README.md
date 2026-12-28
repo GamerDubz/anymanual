@@ -9,7 +9,7 @@ shelf.pdf
 ```
 
 It works out the order itself: which part comes first, from which side it goes on, and which small parts must be in before a big one
-closes them off. You get a PDF with a cover, a parts list, a cut list for wood, and a drawing with arrows for every step.
+closes them off. Twist locks, threads and tight fits are found by moving the real surfaces past each other. You get a PDF with a cover, a parts list, a cut list for wood, and a drawing with arrows for every step.
 One small program, no dependencies, nothing leaves your computer.
 
 ## Install
@@ -21,18 +21,52 @@ Or install it from [crates.io](https://crates.io/crates/anymanual) with Rust 1.9
 cargo install anymanual
 ```
 
+### As a plugin for Claude Code or Codex
+
+The plugin has the MCP server and a small skill that tells an agent how to work with it. The plugin needs the program: `anymanual` must be on the PATH, as `cargo install anymanual` puts it.
+
+```
+claude plugin marketplace add GamerDubz/anymanual
+claude plugin install anymanual@anymanual
+```
+
+```
+codex plugin marketplace add GamerDubz/anymanual
+codex plugin add anymanual@anymanual
+```
+
 ## Use
 
 ```
 anymanual chair.glb -o manual.pdf           or .html, .json (the plan), .csv (the cut list), .png (a picture for each step)
 anymanual chair.obj --unit in --up y        when the file does not say its unit or which way is up
 anymanual chair.3mf --title "Oak chair" --most 4
+anymanual door.glb --rules rules.json       hinges and other joints, and what goes on before what
+anymanual check chair.glb                   parts that run into each other or nearly touch, with the gap in mm
 anymanual serve                             the web page, on this computer: the model builds itself step by step in 3D
 anymanual spec                              what it reads and how it decides
 ```
 
 It reads `.3mf`, `.glb`, `.gltf`, `.obj` and `.stl`. The parts must be separate objects, or at least separate pieces. From a CAD program,
 export the assembly as 3MF, GLB or OBJ; STEP files are not read.
+
+To print the parts first, see [the whole way from a model to a manual](https://github.com/GamerDubz/willitprint/blob/master/docs/pipeline.md).
+
+In the web page, **Cut open** cuts through a step at any depth from six sides, and **Measure** gives the distance between two points, on
+corners if you click near one. Steps with a close fit also get a cut with its sizes in the PDF.
+
+### Joints and rules
+
+Named joints in a GLB or glTF file are read as [sand3d](https://github.com/Sandflow-ai/sand3d) writes them. For other files, or to say more, write a small file:
+
+```json
+{"joints": [{"name": "hinge", "child": "Door", "on": "Frame", "kind": "revolute", "at": [5, 5, 10], "axis": [0, 0, 1], "range": [0, 110]}],
+ "before": [["Dowel", "Side"]],
+ "together": [["Drawer", "Handle"]]}
+```
+
+`before` puts the first on before the second, `together` builds parts apart and puts them on as one. What no order can keep is listed in
+the plan as `rules_not_kept`.
 
 **For AI agents:** `claude mcp add anymanual -- /path/to/anymanual mcp`. Tools: `make`, `plan` (with pictures of steps) and `spec`.
 Add `--local` to keep it to files in the current folder.
@@ -42,7 +76,10 @@ The local server reports its app name, version, and readiness at `GET /health`.
 
 ## What it does not do
 
-- It moves parts in straight lines only. Things that turn, bend or snap are marked "fit together by hand".
+- It finds straight moves, a turn followed by a straight move, and threads of common pitch. Things that bend or snap, or need a longer
+  way round, are marked "fit together by hand".
+- A close fit is tested at points and edges of the surfaces, not everywhere. Look at the cut in the manual before you rely on it.
+- Hinges and other joints are used when the file or the rules name them; they are not guessed.
 - It does not know about glue, about screws that are not in the model, or that a thing may be too heavy to hold while you build.
 - Models drawn for looks, with parts sunk into each other, give more "by hand" steps than real CAD.
 
@@ -51,8 +88,10 @@ Read the manual once before you give it to someone.
 ## How well it works
 
 Its order is right for every test model whose right order is known (a table, a shelf with dowels, a closed box with something inside,
-bolted plates and others: see `tests/all.rs`). It also ran on all 221 printer models that come with Cura 5.4: 65 are a single piece and
-are refused, and for the other 156 it made 1,678 steps, of which 270 (16%) are marked "by hand". Nobody has checked those 156 orders one by one.
+bolted plates and others: see `tests/all.rs`; a twist lock, a
+thread, a hinge and others: `tests/close.rs`). It also ran on all 221 printer models that come with Cura 5.4: 65 are a single piece and
+are refused, and for the other 156 it made 1,678 steps, of which 265 (16%) are marked "by hand".
+205 of those are parts drawn into each other, or with holes in their skin, so no way in can be found. Nobody has checked those 156 orders one by one.
 
 ## Build
 
@@ -68,11 +107,14 @@ the browser version, already loaded, in Node 24.
 
 | | Program | WASM |
 |---|---:|---:|
-| Voron 2 350, whole manual | 723.3 ms | 2,722.3 ms |
-| Voron 2 350, plan only | 181.3 ms |  |
-| Weedo X40, plan only | 638.6 ms |  |
-| Atom 3 Lite, plan only | 483.0 ms |  |
-| Size on disk (Windows) | 962 KiB | 283 KiB |
+| Voron 2 350, whole manual | 1,121.7 ms | 3,569.4 ms |
+| Voron 2 350, plan only | 648.6 ms |  |
+| Weedo X40, plan only | 839.5 ms |  |
+| Atom 3 Lite, plan only | 794.9 ms |  |
+| Size on disk (Windows) | 1,320 KiB | 405 KiB |
+
+Planning takes 1.3 to 3.6 times as long as in 1.0.0 on these printers: parts that do not go in straight are now tried again with exact
+fits and turns. That search is limited, and models without such parts skip it.
 
 Run `node bench/bench.mjs` after building. It fetches the three printer models from Cura 5.4.0, checks that no result has changed, and
 compares with `bench/results.json`, which has every sample. The whole manual is JSON, PDF and HTML; the page makes all of it at once.
