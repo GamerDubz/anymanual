@@ -8,6 +8,7 @@ keywords = ["3d", "assembly", "manual", "mcp", "wasm"]
 categories = ["command-line-utilities"]
 rust-version = "1.99"
 description = "Generate illustrated assembly instructions from 3D models"
+exclude = [".github", "bench", "tools"]
 
 [profile.release]
 opt-level = 3

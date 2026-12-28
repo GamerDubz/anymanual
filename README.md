@@ -15,10 +15,10 @@ One small program, no dependencies, nothing leaves your computer.
 ## Install
 
 Download the program for Windows, Linux or macOS from the [releases](https://github.com/GamerDubz/anymanual/releases), unpack it and run it.
-Or build it with Rust 1.99 or newer:
+Or install it from [crates.io](https://crates.io/crates/anymanual) with Rust 1.99 or newer:
 
 ```
-cargo install --git https://github.com/GamerDubz/anymanual
+cargo install anymanual
 ```
 
 ## Use
